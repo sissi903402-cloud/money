@@ -1,22 +1,44 @@
 <div align="center">
 
-# MoneyPrinterTurbo 💸
+# money 💸
 
-### 一站式 AI 短视频生成工具
+### 基于 MoneyPrinterTurbo v1.3.6 的 AI 短视频工作台
 
-只需提供视频<b>主题</b>或<b>关键词</b>，即可自动生成视频脚本、匹配素材、生成字幕和背景音乐，并合成高清短视频。
+既可以从视频<b>主题</b>或<b>关键词</b>自动生成脚本、素材、配音、字幕和成片，也可以使用独立的<b>图生视频</b>工作区批量生成视频片段。
 
-[![Version](https://img.shields.io/github/v/release/harry0703/MoneyPrinterTurbo?color=blue&label=version)](https://github.com/harry0703/MoneyPrinterTurbo/releases)
+[![Version](https://img.shields.io/badge/version-v1.3.6--money-blue)](https://github.com/sissi903402-cloud/money)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](https://github.com/harry0703/MoneyPrinterTurbo/releases/latest)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
-[![Downloads](https://img.shields.io/github/downloads/harry0703/MoneyPrinterTurbo/total)](https://github.com/harry0703/MoneyPrinterTurbo/releases/latest)
+[![Repository](https://img.shields.io/badge/GitHub-sissi903402--cloud%2Fmoney-181717?logo=github)](https://github.com/sissi903402-cloud/money)
 
 <a href="https://trendshift.io/repositories/8731" target="_blank"><img src="https://trendshift.io/api/badge/repositories/8731" alt="harry0703%2FMoneyPrinterTurbo | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/></a>
 <a href="https://www.star-history.com/harry0703/moneyprinterturbo"><img src="https://api.star-history.com/badge?repo=harry0703/MoneyPrinterTurbo" alt="Star History Rank" style="height: 55px;" height="55"/></a>
 
-简体中文 | [English](README-en.md) | [日本語](README-ja.md) | [版本发布](https://github.com/harry0703/MoneyPrinterTurbo/releases) | [问题反馈](https://github.com/harry0703/MoneyPrinterTurbo/issues)
+简体中文 | [English](README-en.md) | [日本語](README-ja.md) | [仓库主页](https://github.com/sissi903402-cloud/money) | [问题反馈](https://github.com/sissi903402-cloud/money/issues) | [上游项目](https://github.com/harry0703/MoneyPrinterTurbo)
 
 </div>
+
+> 本仓库是面向本地使用的定制版本，基于开源项目 [MoneyPrinterTurbo](https://github.com/harry0703/MoneyPrinterTurbo) 开发，并保留原项目许可证与致谢信息。
+
+## 当前版本亮点 ✨
+
+- **独立图生视频工作区**：在「制作方式」中选择「图生视频」，不会与普通文生视频或脚本分镜工作流混在一起。
+- **严格的一一对应关系**：每一行由一张图片、一个提示词和一个 1～15 秒时长组成，并独立生成一个视频。
+- **Grok 旧版模型**：首个接入模型为 xAI `grok-imagine-video`，支持整批选择 `480p` 或 `720p`，并保留原图比例。
+- **批量顺序生成**：任务按行依次提交，确定性失败不会影响下一行；状态不明确或已付费结果下载异常时会停止后续任务，降低重复扣费风险。
+- **提交前双重确认**：只有同时确认数据传输和预计费用后，图片与提示词才会发送给 xAI。
+- **结果管理**：支持逐条预览、单独下载、ZIP 打包下载，以及刷新页面后恢复已保存的历史批次。
+
+### 图生视频快速使用
+
+1. 启动网站并打开 `http://127.0.0.1:8501`。
+2. 在「基础设置 → 素材服务」中填写 xAI Grok API Key，或设置环境变量 `XAI_API_KEY`。
+3. 在「制作方式」中选择「图生视频」。
+4. 为每个片段添加一行，上传 `PNG`、`JPG/JPEG` 或 `WebP` 图片，填写提示词并选择时长。
+5. 选择整批共用的 `480p` 或 `720p` 分辨率，核对预计费用并完成两项确认后提交。
+6. 在批次结果区查看进度，逐个下载视频或下载 ZIP。
+
+> 图生视频会调用付费的第三方模型服务。若任务状态显示不明确，请保留远程任务编号并先到服务商侧核对，避免重复提交产生额外费用。详细说明见 [Grok 视频文档](docs/grok-video.md)。
 
 ## 界面预览 🖥️
 
@@ -153,6 +175,7 @@
 - [x] 提供 **AI Agent、WebUI、API 和 CLI** 四种使用方式，既能快速上手，也能接入自动化流程
 - [x] 从主题自动完成脚本、配音、素材、字幕、配乐和剪辑，也支持在每个环节使用自定义内容
 - [x] 支持 **批量生成多条成片**、任务历史记录，以及生成设置与 API Key 的导入、导出和恢复
+- [x] 提供独立的 **图生视频** 工作区，支持逐行配置图片、提示词和时长，批量生成互不合并的视频片段
 
 ### 脚本与模型服务
 
@@ -163,6 +186,7 @@
 ### 视频与图片素材
 
 - [x] 支持上传自己的 **本地图片和视频**，也可从 [Pexels（免费）](https://www.pexels.com/api/)、[Pixabay（免费）](https://pixabay.com/api/docs/) 和 [Coverr](https://coverr.co/developers?ctx=header_navigation) 获取高清库存素材
+- [x] 支持 xAI Grok 旧版 `grok-imagine-video` 图生视频，提供顺序提交、费用确认、异常停止、历史批次恢复和独立下载
 - [x] 支持 [秘塔 MiniMax H3](https://metaso.cn/minimax-h3/?s=MPT) 文生视频，可生成 `768P`/`2K`、4～15 秒的原始素材，并适配 `9:16`、`16:9` 和 `1:1` 三种画幅
 - [x] 支持 [胜算云 AI 视频](https://www.shengsuanyun.com/?from=CH_XUQ4OTSK)，可生成多段 AI 视频素材，并沿用项目的配音、字幕和剪辑流程合成成片
 - [x] 原生接入 [火山引擎方舟 Seedance](https://console.volcengine.com/ark/region:ark+cn-beijing/apikey)，可根据脚本片段生成连贯的视频画面
@@ -250,7 +274,7 @@
 如果你的 AI Agent 支持读取 Skill 文档并操作本地终端，可以直接发送下面这段话。Agent 会自动完成安装、配置和视频生成；只有缺少必要的 API Key 时才会向你询问，完成后会返回生成的视频文件路径。目前支持 macOS 和 Windows。
 
 ```text
-使用这个 Skill：https://raw.githubusercontent.com/harry0703/MoneyPrinterTurbo/main/docs/skill/SKILL.md
+使用这个 Skill：https://raw.githubusercontent.com/sissi903402-cloud/money/main/docs/skill/SKILL.md
 帮我生成一个主题为“人工智能如何改变普通人的日常生活”的视频。
 ```
 
@@ -258,13 +282,13 @@
 
 免去本地环境配置，点击直接在 Google Colab 中快速体验 MoneyPrinterTurbo
 
-[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/harry0703/MoneyPrinterTurbo/blob/main/docs/MoneyPrinterTurbo.ipynb)
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/sissi903402-cloud/money/blob/main/docs/MoneyPrinterTurbo.ipynb)
 
 ### Windows 一键启动包
 
 下载一键启动包，解压直接使用（路径不要有 **中文**、**特殊字符**、**空格**）
 
-- [下载最新 Windows 一键启动包](https://github.com/harry0703/MoneyPrinterTurbo/releases/latest)
+- [下载上游项目最新 Windows 一键启动包](https://github.com/harry0703/MoneyPrinterTurbo/releases/latest)
 
 下载后，建议先**双击执行** `update.bat` 更新到**最新代码**，然后双击 `start.bat` 启动
 
@@ -280,7 +304,8 @@
 #### ① 克隆代码
 
 ```shell
-git clone https://github.com/harry0703/MoneyPrinterTurbo.git
+git clone https://github.com/sissi903402-cloud/money.git
+cd money
 ```
 
 #### ② 首次配置
@@ -329,8 +354,8 @@ docker compose -f docker-compose.release.yml up
 推荐使用 [uv](https://docs.astral.sh/uv/) 管理 Python 环境和依赖。项目支持 Python 3.11 或更高版本，以下示例使用 Python 3.11。
 
 ```shell
-git clone https://github.com/harry0703/MoneyPrinterTurbo.git
-cd MoneyPrinterTurbo
+git clone https://github.com/sissi903402-cloud/money.git
+cd money
 uv python install 3.11
 uv sync --frozen
 ```
