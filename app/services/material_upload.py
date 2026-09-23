@@ -1,4 +1,5 @@
 import os
+import re
 import subprocess
 import tempfile
 import warnings
@@ -32,6 +33,7 @@ _IMAGE_FORMATS_BY_EXTENSION = {
     ".jpeg": frozenset({"JPEG"}),
     ".png": frozenset({"PNG"}),
 }
+_LEADING_NUMBER_RE = re.compile(r"^\D*(\d+)")
 
 
 class MaterialUploadError(ValueError):
@@ -86,6 +88,26 @@ def sanitize_material_filename(filename: str) -> str:
         raise MaterialUploadError("invalid local material filename")
     _material_kind(safe_name)
     return safe_name
+
+
+def _filename_number(filename: str) -> int | None:
+    safe_name = (filename or "").replace("\\", "/").split("/")[-1].strip()
+    match = _LEADING_NUMBER_RE.match(safe_name)
+    if not match:
+        return None
+    return int(match.group(1))
+
+
+def sort_uploads_by_filename_number(uploads):
+    """Return uploads ordered by leading filename number, unnumbered items last."""
+    indexed_uploads = list(enumerate(uploads or []))
+
+    def sort_key(item):
+        index, upload = item
+        number = _filename_number(str(getattr(upload, "name", "")))
+        return (number is None, number if number is not None else index, index)
+
+    return [upload for _, upload in sorted(indexed_uploads, key=sort_key)]
 
 
 def _validate_image(file_path: str, extension: str) -> None:

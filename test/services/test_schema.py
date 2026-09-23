@@ -35,6 +35,24 @@ class TestVideoParams(unittest.TestCase):
         with self.assertRaises(ValidationError):
             VideoParams(video_subject="Coffee", video_fit_mode="stretch")
 
+    def test_visual_canvas_options_validate_known_values(self):
+        params = VideoParams(
+            video_subject="Coffee",
+            visual_background_mode="blur",
+            visual_position="top",
+            image_motion_mode="zoom_in",
+        )
+
+        self.assertEqual(params.visual_background_mode, "blur")
+        self.assertEqual(params.visual_position, "top")
+        self.assertEqual(params.image_motion_mode, "zoom_in")
+        with self.assertRaises(ValidationError):
+            VideoParams(video_subject="Coffee", visual_background_mode="rainbow")
+        with self.assertRaises(ValidationError):
+            VideoParams(video_subject="Coffee", visual_position="left_corner")
+        with self.assertRaises(ValidationError):
+            VideoParams(video_subject="Coffee", image_motion_mode="spin")
+
     def test_rejects_non_positive_generation_counts(self):
         for field_name in ("video_clip_duration", "video_count"):
             for value in (0, -1, None):
@@ -49,6 +67,27 @@ class TestVideoParams(unittest.TestCase):
 
         self.assertEqual(params.video_clip_duration, 1)
         self.assertEqual(params.video_count, 1)
+
+    def test_audio_timing_recognition_defaults_off_and_can_be_enabled(self):
+        self.assertFalse(
+            VideoParams(video_subject="Coffee").audio_timing_recognition_enabled
+        )
+        self.assertTrue(
+            VideoParams(
+                video_subject="Coffee",
+                audio_timing_recognition_enabled=True,
+            ).audio_timing_recognition_enabled
+        )
+
+    def test_material_aspect_can_differ_from_final_video_aspect(self):
+        params = VideoParams(
+            video_subject="Coffee",
+            video_aspect=VideoAspect.portrait,
+            material_aspect=VideoAspect.square,
+        )
+
+        self.assertEqual(params.video_aspect, VideoAspect.portrait)
+        self.assertEqual(params.material_aspect, VideoAspect.square)
 
 
 if __name__ == "__main__":

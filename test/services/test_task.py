@@ -97,6 +97,8 @@ class TestTaskService(unittest.TestCase):
             video_count=1,
             video_clip_speed=1.25,
             video_fit_mode="contain",
+            visual_background_mode="blur",
+            visual_position="top",
         )
 
         with (
@@ -118,6 +120,58 @@ class TestTaskService(unittest.TestCase):
             combine_videos.call_args.kwargs["video_fit_mode"],
             params.video_fit_mode,
         )
+        self.assertEqual(
+            combine_videos.call_args.kwargs["visual_background_mode"], "blur"
+        )
+        self.assertEqual(combine_videos.call_args.kwargs["visual_position"], "top")
+
+    def test_get_video_materials_prefers_uploaded_materials_before_search_results(self):
+        params = VideoParams(video_subject="test", video_source="pexels")
+        uploaded = MaterialInfo(provider="local", url="uploaded.mp4")
+        processed = MaterialInfo(provider="local", url="processed-uploaded.mp4")
+        params.video_materials = [uploaded]
+
+        with (
+            patch.object(tm.video, "preprocess_video", return_value=[processed]) as preprocess,
+            patch.object(
+                tm.material,
+                "download_videos",
+                return_value=["pexels-fill.mp4"],
+            ) as download,
+        ):
+            result = tm.get_video_materials(
+                "mixed-materials",
+                params,
+                ["office worker"],
+                12,
+            )
+
+        self.assertEqual(result, ["processed-uploaded.mp4", "pexels-fill.mp4"])
+        preprocess.assert_called_once()
+        download.assert_called_once()
+
+    def test_get_video_materials_uses_material_aspect_for_remote_search(self):
+        params = VideoParams(
+            video_subject="test",
+            video_source="pexels",
+            video_aspect="9:16",
+            material_aspect="1:1",
+        )
+
+        with patch.object(
+            tm.material,
+            "download_videos",
+            return_value=["square-material.mp4"],
+        ) as download:
+            result = tm.get_video_materials(
+                "square-materials",
+                params,
+                ["office worker"],
+                12,
+            )
+
+        self.assertEqual(result, ["square-material.mp4"])
+        self.assertEqual(download.call_args.kwargs["video_aspect"], "1:1")
 
     def test_generate_final_videos_uses_generated_sonilo_music(self):
         """Sonilo 必须针对每条拼接后的视频生成配乐，并传给最终混音。"""
@@ -1105,6 +1159,51 @@ class TestTaskService(unittest.TestCase):
         create_subtitle.assert_called_once()
         whisper_create.assert_not_called()
         whisper_correct.assert_not_called()
+
+    def test_generate_subtitle_reflows_short_voiceover_subtitles_when_enabled(self):
+        """短句口播字幕应在 SRT 生成后重排，不改变配音使用的原始文案。"""
+        task_id = "test-edge-subtitle-short-voiceover"
+        task_dir = utils.task_dir(task_id)
+        params = VideoParams(
+            video_subject="edge subtitle",
+            video_script="这是一个非常重要的产品介绍",
+            subtitle_enabled=True,
+            short_voiceover_subtitles=True,
+        )
+        sub_maker = object()
+
+        def fake_create_subtitle(text, sub_maker, subtitle_file):
+            Path(subtitle_file).write_text(
+                "1\n"
+                "00:00:00,000 --> 00:00:04,000\n"
+                f"{text}\n\n",
+                encoding="utf-8",
+            )
+
+        try:
+            with patch.object(
+                tm.config,
+                "app",
+                dict(tm.config.app, subtitle_provider="edge"),
+            ), patch.object(
+                tm.voice, "create_subtitle", side_effect=fake_create_subtitle
+            ) as create_subtitle:
+                subtitle_path = tm.generate_subtitle(
+                    task_id=task_id,
+                    params=params,
+                    video_script="这是一个非常重要的产品介绍",
+                    sub_maker=sub_maker,
+                    audio_file=os.path.join(task_dir, "audio.mp3"),
+                )
+                items = tm.subtitle.file_to_subtitles(subtitle_path)
+        finally:
+            shutil.rmtree(task_dir, ignore_errors=True)
+
+        create_subtitle.assert_called_once()
+        self.assertEqual(
+            [item[2] for item in items],
+            ["这是一个非常重要的", "产品介绍"],
+        )
 
     def test_start_returns_each_intermediate_result(self):
         """

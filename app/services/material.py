@@ -577,6 +577,66 @@ def search_videos_pexels(
     return []
 
 
+def search_images_pexels(
+    search_term: str,
+    video_aspect: VideoAspect = VideoAspect.portrait,
+) -> List[MaterialInfo]:
+    aspect = VideoAspect(video_aspect)
+    orientation = aspect.name
+    api_key = get_api_key("pexels_api_keys")
+    headers = {
+        "Authorization": api_key,
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36",
+    }
+    params = {"query": search_term, "per_page": 20, "orientation": orientation}
+    query_url = f"https://api.pexels.com/v1/search?{urlencode(params)}"
+    logger.info(f"searching images on pexels: term={search_term!r}")
+
+    try:
+        response = requests.get(
+            query_url,
+            headers=headers,
+            proxies=config.proxy,
+            verify=_get_tls_verify(),
+            timeout=(30, 60),
+        ).json()
+        image_items: List[MaterialInfo] = []
+        for photo in response.get("photos") or []:
+            src = photo.get("src") or {}
+            image_url = str(src.get("large2x") or src.get("large") or src.get("original") or "").strip()
+            if not image_url:
+                continue
+            item = MaterialInfo()
+            item.provider = "pexels_image"
+            item.url = image_url
+            item.duration = 5
+            item.source_info = {
+                "provider": "pexels_image",
+                "search_term": search_term,
+                "asset_id": str(photo.get("id")) if photo.get("id") is not None else None,
+                "source_page": _safe_public_url(photo.get("url")),
+                "creator": _creator_info(
+                    {
+                        "name": photo.get("photographer"),
+                        "profile_url": photo.get("photographer_url"),
+                    }
+                ),
+                "rendition": {
+                    "width": photo.get("width"),
+                    "height": photo.get("height"),
+                },
+            }
+            image_items.append(item)
+        return image_items
+    except Exception as e:
+        logger.error(
+            "pexels image search failed: "
+            f"error={type(e).__name__}, detail={_redact_request_error(e, api_key)}"
+        )
+
+    return []
+
+
 def search_videos_pixabay(
     search_term: str,
     minimum_duration: int,
@@ -1255,6 +1315,46 @@ def save_video(video_url: str, save_dir: str = "") -> str:
 # 生成图片素材，既可指向本地 ComfyUI/SD 网关，也可用于各类 OpenAI 协议中转
 # 服务。生成的图片立即渲染成与 local 素材同款"缓慢放大"mp4 片段，对下游
 # 剪辑流程完全透明。
+def save_image(image_url: str, save_dir: str = "") -> str:
+    if not save_dir:
+        save_dir = utils.storage_dir("cache_images")
+
+    if not os.path.exists(save_dir):
+        os.makedirs(save_dir)
+
+    url_without_query = image_url.split("?")[0]
+    image_path = f"{save_dir}/img-{utils.md5(url_without_query)}.jpg"
+    if os.path.exists(image_path) and os.path.getsize(image_path) > 0:
+        return image_path
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36"
+    }
+    response = requests.get(
+        image_url,
+        headers=headers,
+        proxies=config.proxy,
+        verify=_get_tls_verify(),
+        timeout=(60, 240),
+    )
+    with open(image_path, "wb") as f:
+        f.write(response.content)
+
+    try:
+        with Image.open(image_path) as image:
+            image.load()
+        return image_path
+    except Exception as exc:
+        logger.warning(f"invalid image file: {image_path} => {str(exc)}")
+        try:
+            os.remove(image_path)
+        except Exception as remove_error:
+            logger.warning(
+                f"failed to remove invalid image file: {image_path}, error: {str(remove_error)}"
+            )
+    return ""
+
+
 OPENAI_IMAGE_ENDPOINT_PATH = "images/generations"
 # OpenAI 官方图片接口只接受模型规定的尺寸，不能直接传视频分辨率（如 1080x1920）。
 # 留空 openai_image_size 时按画幅取以下兼容默认值；本地网关可显式配置覆盖。
@@ -1842,6 +1942,66 @@ def _search_videos_with_cache(
         return items
 
 
+def _download_pexels_images_as_videos(
+    *,
+    task_id: str,
+    search_terms: List[str],
+    video_aspect: VideoAspect,
+    audio_duration: float,
+    max_clip_duration: int,
+    material_directory: str,
+    image_motion_mode: str = "zoom_in",
+) -> List[str]:
+    video_paths: List[str] = []
+    material_sources: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+    total_duration = 0.0
+
+    for search_term in search_terms:
+        image_items = search_images_pexels(
+            search_term=search_term,
+            video_aspect=video_aspect,
+        )
+        logger.info(f"found {len(image_items)} images for '{search_term}'")
+        for item in image_items:
+            if item.url in seen_urls:
+                continue
+            seen_urls.add(item.url)
+
+            image_path = save_image(item.url, save_dir=material_directory)
+            if not image_path:
+                continue
+            try:
+                video_file = video.render_image_zoom_video(
+                    image_path,
+                    clip_duration=max_clip_duration,
+                    image_motion_mode=image_motion_mode,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "failed to render pexels image as video: "
+                    f"image={image_path}, error={type(exc).__name__}, detail={exc}"
+                )
+                continue
+
+            item.duration = max_clip_duration
+            video_paths.append(video_file)
+            try:
+                material_sources.append(_material_source_record(item, video_file))
+            except Exception as source_error:
+                logger.warning(
+                    "failed to prepare pexels image source record: "
+                    f"error={type(source_error).__name__}, detail={source_error}"
+                )
+            total_duration += max_clip_duration
+            if total_duration >= audio_duration:
+                _persist_material_sources(task_id, material_sources)
+                return video_paths
+
+    _persist_material_sources(task_id, material_sources)
+    return video_paths
+
+
 def download_videos(
     task_id: str,
     search_terms: List[str],
@@ -1851,6 +2011,7 @@ def download_videos(
     audio_duration: float = 0.0,
     max_clip_duration: int = 5,
     match_script_order: bool = False,
+    image_motion_mode: str = "zoom_in",
 ) -> List[str]:
     provider = "pexels"
     remote_search_videos = search_videos_pexels
@@ -1889,6 +2050,17 @@ def download_videos(
             max_clip_duration=max_clip_duration,
             material_directory=material_directory,
             match_script_order=match_script_order,
+        )
+
+    if source == "pexels_image":
+        return _download_pexels_images_as_videos(
+            task_id=task_id,
+            search_terms=search_terms,
+            video_aspect=video_aspect,
+            audio_duration=audio_duration,
+            max_clip_duration=max_clip_duration,
+            material_directory=material_directory,
+            image_motion_mode=image_motion_mode,
         )
 
     if source == "wavespeed":

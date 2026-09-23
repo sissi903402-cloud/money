@@ -18,6 +18,14 @@ div[data-testid="stSkillsNudge"] {
     text-decoration: none;
 }
 
+.mpt-preview-card--square {
+    aspect-ratio: 1 / 1;
+}
+
+.mpt-preview-card--landscape {
+    aspect-ratio: 16 / 9;
+}
+
 .mpt-preview-card img {
     width: 100%;
     height: 100%;
@@ -529,4 +537,12 @@ div[class*="st-key-task_row_"] button[kind="secondary"] p {
         width: auto !important;
         min-width: 1.75rem !important;
     }
+}
+.voiceover-estimate-hint {
+  margin-top: -0.35rem;
+  margin-bottom: 0.35rem;
+  text-align: right;
+  font-size: 0.78rem;
+  line-height: 1.35;
+  color: rgba(250, 250, 250, 0.62);
 }

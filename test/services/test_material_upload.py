@@ -29,6 +29,21 @@ def _image_bytes(image_format: str = "PNG") -> bytes:
 
 
 class TestMaterialUploadService(unittest.TestCase):
+    def test_sort_uploads_by_leading_filename_number_keeps_unnumbered_last(self):
+        uploads = [
+            SimpleNamespace(name="10-ending.png"),
+            SimpleNamespace(name="cover.png"),
+            SimpleNamespace(name="02-middle.jpg"),
+            SimpleNamespace(name="1-opening.mp4"),
+        ]
+
+        ordered = material_upload.sort_uploads_by_filename_number(uploads)
+
+        self.assertEqual(
+            [item.name for item in ordered],
+            ["1-opening.mp4", "02-middle.jpg", "10-ending.png", "cover.png"],
+        )
+
     def test_sanitize_filename_strips_paths_and_validates_complete_extension(self):
         self.assertEqual(
             material_upload.sanitize_material_filename(r"C:\videos\clip.MOV"),

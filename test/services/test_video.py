@@ -105,6 +105,48 @@ class TestVideoService(unittest.TestCase):
             vd.close_clip(fitted)
             vd.close_clip(source)
 
+    def test_fit_clip_contain_can_position_frame_at_top(self):
+        source_color = [17, 34, 51]
+        source = ImageClip(
+            vd.np.full((90, 160, 3), source_color, dtype=vd.np.uint8)
+        ).with_duration(1)
+        fitted = vd._fit_clip_to_canvas(
+            source,
+            target_width=90,
+            target_height=160,
+            fit_mode=vd.VideoFitMode.contain,
+            position="top",
+        )
+
+        try:
+            frame = fitted.get_frame(0)
+            self.assertEqual(frame[0, 45].tolist(), source_color)
+            self.assertEqual(frame[-1, 45].tolist(), [0, 0, 0])
+        finally:
+            vd.close_clip(fitted)
+            vd.close_clip(source)
+
+    def test_fit_clip_contain_can_use_blurred_background_instead_of_black_bars(self):
+        source_color = [17, 34, 51]
+        source = ImageClip(
+            vd.np.full((90, 160, 3), source_color, dtype=vd.np.uint8)
+        ).with_duration(1)
+        fitted = vd._fit_clip_to_canvas(
+            source,
+            target_width=90,
+            target_height=160,
+            fit_mode=vd.VideoFitMode.contain,
+            background_mode="blur",
+        )
+
+        try:
+            frame = fitted.get_frame(0)
+            self.assertEqual(frame[0, 45].tolist(), source_color)
+            self.assertEqual(frame[-1, 45].tolist(), source_color)
+        finally:
+            vd.close_clip(fitted)
+            vd.close_clip(source)
+
     def test_delete_files_deduplicates_paths_and_ignores_missing_files(self):
         """
         循环片段会让同一路径在拼接列表中重复出现，清理时每个路径只能删除一次。

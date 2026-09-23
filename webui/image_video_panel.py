@@ -24,6 +24,11 @@ def _clear_confirmations():
     st.session_state["image_video_charge_confirmed"] = False
 
 
+def _bulk_prompt_lines():
+    text = st.session_state.get("ai_video_bulk_prompts", "")
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
 def _edit_rows(action, row_id=None):
     rows = st.session_state["image_video_rows"]
     if action == "add":
@@ -160,8 +165,8 @@ def render_image_video_panel():
         st.session_state["image_video_rows"] = [str(uuid4())]
     if st.session_state.pop("image_video_clear_pending", False):
         _clear_confirmations()
-    st.subheader("图片转视频")
-    st.caption("每行一张图片、一段提示词，独立生成一个视频，保留原图比例。")
+    st.subheader("AI 视频生成")
+    st.caption("只生成独立视频片段；配音、字幕、背景音乐和完整剪辑放在完整视频生成里处理。")
     provider_id = st.selectbox(
         "视频提供商", list(PROVIDER_OPTIONS), format_func=PROVIDER_OPTIONS.get,
         key="image_video_provider", on_change=_clear_confirmations,
@@ -169,35 +174,76 @@ def render_image_video_panel():
     resolution = st.selectbox(
         "分辨率", ["720p", "480p"], key="image_video_resolution", on_change=_clear_confirmations,
     )
-    st.button("添加一行", key="image_video_add_row", on_click=_edit_rows, args=("add",))
+    bulk_cols = st.columns(2)
+    with bulk_cols[0]:
+        bulk_uploads = st.file_uploader(
+            "批量上传首帧图",
+            type=["png", "jpg", "jpeg", "webp"],
+            accept_multiple_files=True,
+            key="image_video_bulk_uploads",
+            on_change=_clear_confirmations,
+        )
+    with bulk_cols[1]:
+        st.text_area(
+            "批量粘贴提示词",
+            placeholder="一行一个提示词，按顺序匹配左侧图片",
+            height=126,
+            key="ai_video_bulk_prompts",
+            on_change=_clear_confirmations,
+        )
+    prompt_lines = _bulk_prompt_lines()
+    target_row_count = max(
+        1,
+        len(st.session_state["image_video_rows"]),
+        len(bulk_uploads or []),
+        len(prompt_lines),
+    )
+    while len(st.session_state["image_video_rows"]) < target_row_count:
+        st.session_state["image_video_rows"].append(str(uuid4()))
+
+    toolbar = st.columns([1, 1, 2])
+    toolbar[0].button("添加一行", key="image_video_add_row", on_click=_edit_rows, args=("add",))
+    toolbar[1].metric("待生成片段", target_row_count)
     rows = []
     row_ids = st.session_state["image_video_rows"]
     for index, row_id in enumerate(row_ids):
         with st.container(border=True):
-            st.markdown(f"**第 {index + 1} 行**")
-            upload = st.file_uploader(
-                "上传图片", type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=False,
-                key=f"image_video_upload_{row_id}", on_change=_clear_confirmations,
-            )
+            st.markdown(f"**片段 {index + 1}**")
+            row_cols = st.columns([0.38, 0.62])
+            with row_cols[0]:
+                upload = st.file_uploader(
+                    "首帧图", type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=False,
+                    key=f"image_video_upload_{row_id}", on_change=_clear_confirmations,
+                )
+                if upload is None and bulk_uploads and index < len(bulk_uploads):
+                    upload = bulk_uploads[index]
+                    st.caption(f"使用批量图片：{upload.name}")
             if upload is not None:
                 try:
-                    st.image(upload.getvalue(), width=280)
+                    row_cols[0].image(upload.getvalue(), width=220)
                 except Exception:
                     st.error(f"第 {index + 1} 行：图片无法预览，请检查文件")
-            prompt = st.text_area(
-                "视频提示词", key=f"image_video_prompt_{row_id}", on_change=_clear_confirmations,
-            )
-            duration = st.number_input(
-                "视频时长（秒）", min_value=1, max_value=15, value=5, step=1,
-                key=f"image_video_duration_{row_id}", on_change=_clear_confirmations,
-            )
-            columns = st.columns(3)
-            columns[0].button("上移", key=f"image_video_up_{row_id}", disabled=index == 0,
-                              on_click=_edit_rows, args=("up", row_id))
-            columns[1].button("下移", key=f"image_video_down_{row_id}", disabled=index == len(row_ids) - 1,
-                              on_click=_edit_rows, args=("down", row_id))
-            columns[2].button("删除", key=f"image_video_delete_{row_id}",
-                              on_click=_edit_rows, args=("delete", row_id))
+            with row_cols[1]:
+                prompt_key = f"image_video_prompt_{row_id}"
+                if (
+                    not st.session_state.get(prompt_key)
+                    and index < len(prompt_lines)
+                ):
+                    st.session_state[prompt_key] = prompt_lines[index]
+                prompt = st.text_area(
+                    "动作提示词", key=prompt_key, on_change=_clear_confirmations,
+                )
+                duration = st.number_input(
+                    "视频时长（秒）", min_value=1, max_value=15, value=5, step=1,
+                    key=f"image_video_duration_{row_id}", on_change=_clear_confirmations,
+                )
+                columns = st.columns(3)
+                columns[0].button("上移", key=f"image_video_up_{row_id}", disabled=index == 0,
+                                  on_click=_edit_rows, args=("up", row_id))
+                columns[1].button("下移", key=f"image_video_down_{row_id}", disabled=index == len(row_ids) - 1,
+                                  on_click=_edit_rows, args=("down", row_id))
+                columns[2].button("删除", key=f"image_video_delete_{row_id}",
+                                  on_click=_edit_rows, args=("delete", row_id))
             rows.append((row_id, upload, prompt, duration))
     draft = ImageVideoBatch(
         id="preview", provider_id=provider_id, resolution=resolution,

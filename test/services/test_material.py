@@ -11,6 +11,7 @@ import requests
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from app.config import config
+from app.models.schema import VideoAspect
 from app.services import material
 
 
@@ -74,6 +75,50 @@ class TestMaterialTlsVerification(unittest.TestCase):
             "https://www.pexels.com/@creator/",
         )
         self.assertEqual(results[0].source_info["rendition"]["id"], "987")
+
+    def test_search_pexels_images_returns_photo_materials(self):
+        config.app["pexels_api_keys"] = ["pexels-key"]
+        config.app.pop("tls_verify", None)
+        config.proxy.clear()
+
+        fake_response = SimpleNamespace(
+            json=lambda: {
+                "photos": [
+                    {
+                        "id": 4321,
+                        "url": "https://www.pexels.com/photo/example-4321/?token=drop",
+                        "photographer": "Photo Creator",
+                        "photographer_url": "https://www.pexels.com/@photo/?secret=drop",
+                        "width": 1200,
+                        "height": 1800,
+                        "src": {
+                            "large2x": "https://images.pexels.com/photos/4321/pexels-photo.jpeg?auto=compress",
+                            "original": "https://images.pexels.com/photos/4321/original.jpeg",
+                        },
+                    }
+                ]
+            }
+        )
+
+        with patch("app.services.material.requests.get", return_value=fake_response) as get:
+            results = material.search_images_pexels("city", VideoAspect.portrait)
+
+        self.assertEqual(len(results), 1)
+        self.assertTrue(get.call_args.kwargs["verify"])
+        self.assertEqual(results[0].provider, "pexels_image")
+        self.assertEqual(
+            results[0].url,
+            "https://images.pexels.com/photos/4321/pexels-photo.jpeg?auto=compress",
+        )
+        self.assertEqual(results[0].source_info["asset_id"], "4321")
+        self.assertEqual(
+            results[0].source_info["source_page"],
+            "https://www.pexels.com/photo/example-4321/",
+        )
+        self.assertEqual(
+            results[0].source_info["creator"]["profile_page"],
+            "https://www.pexels.com/@photo/",
+        )
 
     def test_search_pixabay_allows_explicit_tls_disable_for_proxy(self):
         """
@@ -581,6 +626,52 @@ class TestMaterialTlsVerification(unittest.TestCase):
 
             self.assertTrue(os.path.exists(video_path))
             self.assertTrue(get.call_args.kwargs["verify"])
+
+    def test_download_videos_with_pexels_image_source_renders_zoom_clips(self):
+        image_items = [
+            material.MaterialInfo(
+                provider="pexels_image",
+                url="https://images.example/one.jpg",
+                duration=5,
+                source_info={"provider": "pexels_image", "asset_id": "one"},
+            ),
+            material.MaterialInfo(
+                provider="pexels_image",
+                url="https://images.example/two.jpg",
+                duration=5,
+                source_info={"provider": "pexels_image", "asset_id": "two"},
+            ),
+        ]
+
+        with (
+            patch.object(material, "search_images_pexels", return_value=image_items) as search,
+            patch.object(
+                material,
+                "save_image",
+                side_effect=["/tmp/one.jpg", "/tmp/two.jpg"],
+            ) as save_image,
+            patch.object(
+                material.video,
+                "render_image_zoom_video",
+                side_effect=["/tmp/one.jpg.mp4", "/tmp/two.jpg.mp4"],
+            ) as render,
+            patch.object(material, "_persist_material_sources") as persist,
+        ):
+            result = material.download_videos(
+                task_id="pexels-image-source",
+                search_terms=["office", "city"],
+                source="pexels_image",
+                audio_duration=10,
+                max_clip_duration=5,
+                image_motion_mode="none",
+            )
+
+        self.assertEqual(result, ["/tmp/one.jpg.mp4", "/tmp/two.jpg.mp4"])
+        self.assertEqual(search.call_count, 1)
+        self.assertEqual(save_image.call_count, 2)
+        self.assertEqual(render.call_count, 2)
+        self.assertEqual(render.call_args.kwargs["image_motion_mode"], "none")
+        persist.assert_called_once()
 
     def test_download_videos_accepts_plain_string_concat_mode(self):
         """

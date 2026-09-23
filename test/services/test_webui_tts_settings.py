@@ -65,6 +65,26 @@ def test_all_tts_api_key_labels_include_an_official_configuration_link():
             assert "](" in label, f"{locale}: {label_key}"
 
 
+def test_uploaded_voiceover_mode_explains_script_led_timing_controls():
+    source = WEBUI_MAIN.read_text(encoding="utf-8")
+    zh_translations = _load_translation("zh")
+
+    expected_keys = [
+        "Voiceover Workflow Hint",
+        "Uploaded Voiceover Timing Hint",
+        "Audio Timing Recognition",
+        "Audio Timing Recognition Help",
+        "Audio Timing Recognition Disabled Hint",
+        "Audio Timing Recognition Fallback Hint",
+    ]
+    for key in expected_keys:
+        assert f'tr("{key}")' in source
+        assert key in zh_translations
+
+    assert "audio_timing_recognition_checkbox" in source
+    assert "audio_timing_recognition_enabled" in source
+
+
 def test_tts_provider_inputs_render_the_standardized_labels():
     """实际切换每个 TTS Provider，确认输入框没有绕过统一后的翻译标签。"""
     test_ui = dict(

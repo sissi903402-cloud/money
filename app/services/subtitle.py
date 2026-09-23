@@ -18,6 +18,181 @@ compute_type = config.whisper.get("compute_type", "int8")
 initial_prompt = config.whisper.get("initial_prompt", "") or None
 model = None
 
+_SENTENCE_PUNCTUATION_RE = re.compile(r"[，,。.!！?？;；:：、…—\-]+")
+_HAN_RE = re.compile(r"[\u4e00-\u9fff]")
+_PREFERRED_SHORT_BREAKS = (
+    "但是",
+    "然后",
+    "所以",
+    "因为",
+    "如果",
+    "比如",
+    "当然",
+    "同时",
+    "而且",
+    "或者",
+    "以及",
+    "并且",
+    "可以",
+    "需要",
+    "希望",
+)
+
+
+def _han_count(text: str) -> int:
+    return len(_HAN_RE.findall(text))
+
+
+def _split_short_subtitle_sentence(sentence: str, max_chinese_chars: int) -> list[str]:
+    sentence = sentence.strip()
+    if not sentence:
+        return []
+    if _han_count(sentence) <= max_chinese_chars:
+        return [sentence]
+
+    parts = []
+    remaining = sentence
+    while remaining:
+        if _han_count(remaining) <= max_chinese_chars:
+            parts.append(remaining)
+            break
+
+        han_seen = 0
+        hard_limit = len(remaining)
+        for index, char in enumerate(remaining):
+            if _HAN_RE.fullmatch(char):
+                han_seen += 1
+            if han_seen > max_chinese_chars:
+                hard_limit = index
+                break
+
+        split_at = hard_limit
+        for marker in _PREFERRED_SHORT_BREAKS:
+            marker_index = remaining.rfind(marker, 0, hard_limit)
+            if marker_index > 0:
+                candidate = marker_index
+                if _han_count(remaining[:candidate]) > 0:
+                    split_at = candidate
+                    break
+
+        if split_at <= 0:
+            split_at = hard_limit
+        while split_at < len(remaining) and remaining[split_at] == "的":
+            split_at += 1
+        if split_at <= 0 or split_at >= len(remaining):
+            split_at = hard_limit
+
+        part = remaining[:split_at].strip()
+        if part:
+            parts.append(part)
+        remaining = remaining[split_at:].strip()
+
+    return parts
+
+
+def format_short_voiceover_subtitles(script: str, max_chinese_chars: int = 9) -> str:
+    """Format a voiceover script as short Chinese subtitle display lines."""
+    if max_chinese_chars < 1:
+        raise ValueError("max_chinese_chars must be greater than 0")
+
+    paragraphs = re.split(r"(\n\s*\n)", script or "")
+    output_lines = []
+    previous_was_break = False
+    for paragraph in paragraphs:
+        if not paragraph:
+            continue
+        if re.fullmatch(r"\n\s*\n", paragraph):
+            if output_lines and not previous_was_break:
+                output_lines.append("")
+                previous_was_break = True
+            continue
+
+        normalized = _SENTENCE_PUNCTUATION_RE.sub("。", paragraph)
+        sentences = [item.strip() for item in normalized.split("。") if item.strip()]
+        for sentence in sentences:
+            output_lines.extend(
+                _split_short_subtitle_sentence(sentence, max_chinese_chars)
+            )
+            previous_was_break = False
+
+    return "\n".join(output_lines).strip()
+
+
+def _parse_srt_timestamp(timestamp: str) -> float:
+    hours, minutes, rest = timestamp.split(":")
+    seconds, milliseconds = rest.split(",")
+    return (
+        int(hours) * 3600
+        + int(minutes) * 60
+        + int(seconds)
+        + int(milliseconds) / 1000
+    )
+
+
+def _format_srt_timestamp(seconds: float) -> str:
+    milliseconds_total = max(0, int(round(seconds * 1000)))
+    milliseconds = milliseconds_total % 1000
+    total_seconds = milliseconds_total // 1000
+    second = total_seconds % 60
+    total_minutes = total_seconds // 60
+    minute = total_minutes % 60
+    hour = total_minutes // 60
+    return f"{hour:02d}:{minute:02d}:{second:02d},{milliseconds:03d}"
+
+
+def _split_srt_time_range(time_range: str) -> tuple[float, float]:
+    start_text, end_text = [part.strip() for part in time_range.split("-->", 1)]
+    return _parse_srt_timestamp(start_text), _parse_srt_timestamp(end_text)
+
+
+def reflow_srt_with_short_voiceover_subtitles(
+    subtitle_file: str, max_chinese_chars: int = 9
+) -> str:
+    """Rewrite an existing SRT so each display line follows the short subtitle rule."""
+    subtitle_items = file_to_subtitles(subtitle_file)
+    if not subtitle_items:
+        return subtitle_file
+
+    rewritten_blocks = []
+    next_index = 1
+    for _, time_range, text in subtitle_items:
+        short_lines = [
+            line
+            for line in format_short_voiceover_subtitles(
+                text, max_chinese_chars=max_chinese_chars
+            ).splitlines()
+            if line.strip()
+        ]
+        if not short_lines:
+            continue
+
+        start_seconds, end_seconds = _split_srt_time_range(time_range)
+        duration = max(0.0, end_seconds - start_seconds)
+        segment_duration = duration / len(short_lines) if duration else 0.0
+        for offset, line in enumerate(short_lines):
+            segment_start = start_seconds + segment_duration * offset
+            segment_end = (
+                end_seconds
+                if offset == len(short_lines) - 1
+                else start_seconds + segment_duration * (offset + 1)
+            )
+            rewritten_blocks.append(
+                utils.text_to_srt(
+                    next_index,
+                    line,
+                    segment_start,
+                    segment_end,
+                )
+            )
+            next_index += 1
+
+    if not rewritten_blocks:
+        return subtitle_file
+
+    with open(subtitle_file, "w", encoding="utf-8") as file:
+        file.write("\n".join(rewritten_blocks) + "\n")
+    return subtitle_file
+
 
 def create(audio_file, subtitle_file: str = ""):
     global model

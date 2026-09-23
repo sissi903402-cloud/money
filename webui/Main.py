@@ -49,10 +49,14 @@ from app.services import (
     llm,
     loomloom,
     material,
+    material_plan,
+    material_upload,
     metaso_minimax,
     ofox,
     grok,
+    subtitle,
     video,
+    voiceover_estimate,
     volcengine_seedance,
     voice,
     webui_task,
@@ -105,9 +109,8 @@ VOICE_MODE_TTS = "tts"
 VOICE_MODE_UPLOAD = "upload"
 VOICE_MODE_NONE = "none"
 WORKFLOW_LABELS = {
-    "ordinary": "普通视频制作",
-    "storyboard": "脚本分镜制作",
-    "image_video": "图生视频",
+    "ordinary": "完整视频生成",
+    "image_video": "AI 视频生成",
 }
 LOOMLOOM_MAX_POLL_FAILURES = 5
 AZURE_TTS_V1_DEFAULT_REGION = "中国大陆"
@@ -230,17 +233,72 @@ AZURE_TTS_V1_REGION_COUNTRIES = {
 # 火山引擎排列；其余服务随后展示。这样用户在两个入口看到的顺序一致，同时
 # 不改变 config.toml、历史任务和 API 请求中的字段语义，旧用户无需迁移配置。
 VIDEO_SOURCE_GROUPS = {
-    "stock_video": ("pexels", "pixabay", "coverr"),
-    "ai_video": (
-        "metaso_minimax",
-        "loomloom",
-        "volcengine_seedance",
-        "wavespeed",
-        "ofox",
-        "grok",
-    ),
-    "ai_image": ("openai_image", "hybrid"),
+    "stock_video": ("pexels", "pexels_image"),
     "local": ("local",),
+}
+COMPLETE_VIDEO_MODE_LABELS = {
+    "upload": "上传素材成片",
+    "search": "素材搜索成片",
+    "mixed": "混合素材成片",
+}
+COMPLETE_VIDEO_ENTRY_LABELS = {
+    "single": "单条精修",
+    "batch": "批量口播",
+}
+COMPLETE_VIDEO_MODE_DEFAULT_SOURCES = {
+    "upload": "local",
+    "search": "pexels",
+    "mixed": "pexels",
+}
+COMPLETE_VIDEO_MODE_DEFAULT_FIT_MODES = {
+    "upload": VideoFitMode.contain.value,
+    "search": VideoFitMode.cover.value,
+    "mixed": VideoFitMode.contain.value,
+}
+MATERIAL_MATCH_MODE_LABELS = {
+    "approx_45": "按指定镜头数拆分",
+    "subtitle_line": "一句字幕对应一个素材",
+    "paragraph": "一段文案对应一个素材",
+    "auto": "系统自动判断",
+}
+MATERIAL_MATCH_MODE_HELP = {
+    "approx_45": "按你输入的镜头数拆分完整口播，输出镜头序号、镜头标题和口播文本。",
+    "subtitle_line": "适合需要画面跟字幕强同步的短视频，但素材段会比较多。",
+    "paragraph": "适合你已经手动分好段落，一段口播只配一个素材。",
+    "auto": "系统会根据段落数量和长度自动选择更合适的分段方式。",
+}
+MATERIAL_SEARCH_SCENE_LABELS = {
+    key: labels[0] for key, labels in material_plan.MATERIAL_SEARCH_SCENES.items()
+}
+MATERIAL_VISUAL_STYLE_LABELS = {
+    key: labels[0] for key, labels in material_plan.MATERIAL_VISUAL_STYLES.items()
+}
+MATERIAL_SEARCH_STYLE_LABELS = MATERIAL_VISUAL_STYLE_LABELS
+MATERIAL_MOOD_LABELS = {
+    key: labels[0] for key, labels in material_plan.MATERIAL_SEARCH_MOODS.items()
+}
+MATERIAL_ASSET_TYPE_LABELS = {
+    key: labels[0] for key, labels in material_plan.MATERIAL_ASSET_TYPES.items()
+}
+PEXELS_MATERIAL_ORIENTATION_LABELS = {
+    "auto": "跟随成片比例",
+    VideoAspect.square.value: "1:1 方形素材",
+    VideoAspect.portrait.value: "9:16 竖版素材",
+    VideoAspect.landscape.value: "16:9 横版素材",
+}
+MATERIAL_CANDIDATES_PER_SEGMENT = 1
+MATERIAL_BACKGROUND_LABELS = {
+    "black": "黑色背景",
+    "blur": "模糊背景",
+}
+MATERIAL_POSITION_LABELS = {
+    "center": "画面居中",
+    "top": "画面靠上",
+    "bottom": "画面靠下",
+}
+MATERIAL_IMAGE_MOTION_LABELS = {
+    "zoom_in": "轻微放大",
+    "none": "无动效",
 }
 # Upload-Post 的 API Key 与发布用户分别在两个页面管理，并且发布用户名称
 # 不等于登录邮箱。集中维护入口可以避免多语言文案各自硬编码 URL 后发生偏差，
@@ -3437,8 +3495,6 @@ def _render_settings_dialog():
                 st.caption(tr("Stock Video APIs Help"))
 
                 pexels_api_key = _get_material_api_keys("pexels_api_keys")
-                pixabay_api_key = _get_material_api_keys("pixabay_api_keys")
-                coverr_api_key = _get_material_api_keys("coverr_api_keys")
                 pexels_api_key = st.text_input(
                     tr("Pexels API Key"),
                     value=pexels_api_key,
@@ -3446,22 +3502,6 @@ def _render_settings_dialog():
                     key="pexels_api_keys_input",
                 )
                 _save_material_api_keys("pexels_api_keys", pexels_api_key)
-
-                pixabay_api_key = st.text_input(
-                    tr("Pixabay API Key"),
-                    value=pixabay_api_key,
-                    type="password",
-                    key="pixabay_api_keys_input",
-                )
-                _save_material_api_keys("pixabay_api_keys", pixabay_api_key)
-
-                coverr_api_key = st.text_input(
-                    tr("Coverr API Key"),
-                    value=coverr_api_key,
-                    type="password",
-                    key="coverr_api_keys_input",
-                )
-                _save_material_api_keys("coverr_api_keys", coverr_api_key)
 
             with st.container(border=True):
                 st.markdown(f"#### {tr('AI Video Generation APIs')}")
@@ -4561,7 +4601,85 @@ def _render_script_settings(panel, params):
             )
 
 
-def _render_video_settings(panel, params):
+def _render_compact_video_settings(panel, params):
+    uploaded_files = []
+    with panel:
+        with st.container(border=True):
+            st.write("素材基础设置")
+            video_source_labels = {
+                "pexels": tr("Pexels"),
+                "pexels_image": "Pexels 图片",
+                "local": tr("Local file"),
+            }
+            saved_video_source_name = str(
+                config.app.get("video_source", "pexels") or "pexels"
+            )
+            allowed_video_sources = (
+                VIDEO_SOURCE_GROUPS["stock_video"] + VIDEO_SOURCE_GROUPS["local"]
+            )
+            if saved_video_source_name not in allowed_video_sources:
+                saved_video_source_name = "pexels"
+            params.video_source = grouped_selectbox(
+                "素材来源",
+                groups=(
+                    (tr("Stock Video"), VIDEO_SOURCE_GROUPS["stock_video"]),
+                    (tr("Local Material"), VIDEO_SOURCE_GROUPS["local"]),
+                ),
+                default_value=saved_video_source_name,
+                key="video_source_select",
+                format_func=video_source_labels.get,
+                settings_label=tr("Configure Material Sources"),
+                on_settings=_open_material_settings_dialog,
+            )
+            _set_runtime_config("app", "video_source", params.video_source)
+
+            if params.video_source == "local":
+                local_file_types = sorted(
+                    extension.removeprefix(".")
+                    for extension in LOCAL_MATERIAL_EXTENSIONS
+                )
+                uploaded_files = st.file_uploader(
+                    tr("Upload Local Files"),
+                    type=local_file_types
+                    + [file_type.upper() for file_type in local_file_types],
+                    accept_multiple_files=True,
+                    key="local_video_materials_uploader",
+                )
+
+            video_aspect_ratios = [
+                (tr("Portrait"), VideoAspect.portrait.value),
+                (tr("Landscape"), VideoAspect.landscape.value),
+            ]
+            video_aspect_values = [value for _, value in video_aspect_ratios]
+            video_aspect_config_key = f"video_aspect_{params.video_source}"
+            selected_aspect_ratio = stable_selectbox(
+                tr("Video Ratio"),
+                options=video_aspect_values,
+                default_value=_saved_ui_choice(
+                    video_aspect_config_key,
+                    video_aspect_values,
+                    VideoAspect.portrait.value,
+                ),
+                key=f"video_aspect_for_{params.video_source}",
+                format_func=lambda value: dict(
+                    (v, label) for label, v in video_aspect_ratios
+                )[value],
+            )
+            params.video_aspect = VideoAspect(selected_aspect_ratio)
+            _set_runtime_config(
+                "ui", video_aspect_config_key, params.video_aspect.value
+            )
+
+    params.video_concat_mode = VideoConcatMode.sequential
+    params.video_transition_mode = VideoTransitionMode.none
+    params.video_clip_speed = _saved_ui_number("video_clip_speed", 1.0, 0.5, 2.0)
+    params.video_count = _saved_ui_choice("video_count", [1, 2, 3, 4, 5], 1)
+    return uploaded_files
+
+
+def _render_video_settings(panel, params, compact=False):
+    if compact:
+        return _render_compact_video_settings(panel, params)
     """渲染视频设置并返回本次选择的本地素材。"""
     uploaded_files = []
     with panel:
@@ -4573,27 +4691,21 @@ def _render_video_settings(panel, params):
             ]
             video_source_labels = {
                 "pexels": tr("Pexels"),
-                "hybrid": "混合素材：AI图 + Pexels",
-                "pixabay": tr("Pixabay"),
-                "coverr": tr("Coverr"),
-                "wavespeed": tr("WaveSpeed AI Video"),
-                "volcengine_seedance": tr("Volcano Engine Seedance"),
-                "ofox": tr("OFox AI Video"),
-                "grok": "Grok 旧版视频（xAI）",
-                "metaso_minimax": tr("Metaso MiniMax H3"),
-                "loomloom": tr("Shengsuan Cloud AI Video"),
-                "openai_image": tr("OpenAI Compatible Text-to-Image"),
+                "pexels_image": "Pexels 图片",
                 "local": tr("Local file"),
             }
             saved_video_source_name = str(
                 config.app.get("video_source", "pexels") or "pexels"
             )
+            allowed_video_sources = (
+                VIDEO_SOURCE_GROUPS["stock_video"] + VIDEO_SOURCE_GROUPS["local"]
+            )
+            if saved_video_source_name not in allowed_video_sources:
+                saved_video_source_name = "pexels"
             params.video_source = grouped_selectbox(
                 tr("Video Source"),
                 groups=(
                     (tr("Stock Video"), VIDEO_SOURCE_GROUPS["stock_video"]),
-                    (tr("AI Video"), VIDEO_SOURCE_GROUPS["ai_video"]),
-                    (tr("AI Image"), VIDEO_SOURCE_GROUPS["ai_image"]),
                     (tr("Local Material"), VIDEO_SOURCE_GROUPS["local"]),
                 ),
                 default_value=saved_video_source_name,
@@ -4604,20 +4716,6 @@ def _render_video_settings(panel, params):
             )
             _set_runtime_config("app", "video_source", params.video_source)
 
-            if params.video_source == "wavespeed":
-                st.caption(tr("WaveSpeed AI Video Help"))
-
-            if params.video_source == "hybrid":
-                st.caption(
-                    "先生成 1 张封面图 + 4 张关键分镜图，再用 Pexels 搜索素材补足剪辑。"
-                )
-
-            if params.video_source == "volcengine_seedance":
-                st.caption(tr("Volcano Engine Seedance Help"))
-            if params.video_source == "ofox":
-                st.caption(tr("OFox AI Video Help"))
-            if params.video_source == "metaso_minimax":
-                st.caption(tr("Metaso MiniMax H3 Help"))
             if params.video_source == "local":
                 # Streamlit 的文件类型校验对扩展名大小写敏感，这里同时放行大小写两种形式。
                 local_file_types = sorted(
@@ -4769,7 +4867,7 @@ def _render_video_settings(panel, params):
                 else [2, 3, 4, 5, 6, 7, 8, 9, 10]
             )
             params.video_clip_duration = stable_selectbox(
-                tr("Clip Duration"),
+                "单个素材展示/截取时长（秒）",
                 options=video_clip_durations,
                 default_value=_saved_ui_choice(
                     "video_clip_duration",
@@ -4777,7 +4875,7 @@ def _render_video_settings(panel, params):
                     5 if params.video_source == "metaso_minimax" else 3,
                 ),
                 key="video_clip_duration_select",
-                help=tr("Clip Duration Help"),
+                help="图片素材按这个秒数展示；视频素材最多截取这个秒数；搜索素材和上传素材都会使用。",
             )
             _set_runtime_config(
                 "ui", "video_clip_duration", params.video_clip_duration
@@ -4793,18 +4891,18 @@ def _render_video_settings(panel, params):
                 )
             )
             params.video_clip_speed = st.slider(
-                tr("Clip Speed"),
+                "素材播放速度",
                 min_value=0.5,
                 max_value=2.0,
                 step=0.05,
                 format="%.2fx",
                 key=clip_speed_key,
-                help=tr("Clip Speed Help"),
+                help="作用到最终素材片段：上传视频、搜索视频、图片转成的视频片段都会跟随这个速度。",
             )
             _set_runtime_config("ui", "video_clip_speed", params.video_clip_speed)
             video_count_options = [1, 2, 3, 4, 5]
             params.video_count = stable_selectbox(
-                tr("Number of Videos Generated Simultaneously"),
+                "同时生成成片数量",
                 options=video_count_options,
                 default_value=_saved_ui_choice(
                     "video_count", video_count_options, 1
@@ -4846,19 +4944,6 @@ def _render_video_settings(panel, params):
             else:
                 _set_runtime_config("app", "video_codec", selected_video_codec)
 
-            if params.video_source == "loomloom":
-                _render_loomloom_video_settings(params)
-
-            if params.video_source == "wavespeed":
-                _render_wavespeed_video_settings(params)
-            if params.video_source == "volcengine_seedance":
-                _render_seedance_video_settings(params)
-            if params.video_source == "grok":
-                _render_grok_video_settings(params)
-            if params.video_source == "ofox":
-                _render_ofox_video_settings(params)
-            if params.video_source == "metaso_minimax":
-                _render_metaso_minimax_video_settings(params)
     return uploaded_files
 
 
@@ -5913,7 +5998,11 @@ def _render_audio_settings(panel, params):
                 width="stretch",
             )
             _set_runtime_config("ui", "voice_mode", voice_mode)
+            st.caption(tr("Voiceover Workflow Hint"))
             tts_mode_enabled = voice_mode == VOICE_MODE_TTS
+            if voice_mode != VOICE_MODE_UPLOAD:
+                params.audio_timing_recognition_enabled = False
+                _set_runtime_config("ui", "audio_timing_recognition_enabled", False)
 
             # Provider 下拉只负责选择自动配音服务；无配音已经由上方模式控制，
             # 不再作为 TTS Provider 混入列表，避免两个入口表达同一状态。
@@ -6418,6 +6507,29 @@ def _render_audio_settings(panel, params):
                     key="custom_audio_file_uploader",
                     help=tr("Upload Voiceover File Help"),
                 )
+                st.caption(tr("Uploaded Voiceover Timing Hint"))
+                audio_timing_recognition_disabled = not bool(
+                    uploaded_audio_file
+                ) or not bool(str(params.video_script or "").strip())
+                params.audio_timing_recognition_enabled = st.checkbox(
+                    tr("Audio Timing Recognition"),
+                    value=bool(
+                        config.ui.get("audio_timing_recognition_enabled", False)
+                    )
+                    and not audio_timing_recognition_disabled,
+                    key="audio_timing_recognition_checkbox",
+                    disabled=audio_timing_recognition_disabled,
+                    help=tr("Audio Timing Recognition Help"),
+                )
+                _set_runtime_config(
+                    "ui",
+                    "audio_timing_recognition_enabled",
+                    params.audio_timing_recognition_enabled,
+                )
+                if audio_timing_recognition_disabled:
+                    st.caption(tr("Audio Timing Recognition Disabled Hint"))
+                elif params.audio_timing_recognition_enabled:
+                    st.info(tr("Audio Timing Recognition Fallback Hint"))
                 params.voice_volume = stable_selectbox(
                     tr("Voiceover Volume"),
                     options=voice_volume_options,
@@ -6461,6 +6573,18 @@ def _render_subtitle_settings(panel, params):
             )
             _set_runtime_config("ui", "subtitle_enabled", params.subtitle_enabled)
             subtitle_settings_disabled = not params.subtitle_enabled
+            params.short_voiceover_subtitles = st.checkbox(
+                "口播短字幕（每行不超过 9 个汉字）",
+                key="short_voiceover_subtitles_checkbox",
+                disabled=subtitle_settings_disabled,
+                help="先把标点统一成句号，再按适合停顿的位置拆短句；只影响字幕，不改口播文案。",
+            )
+            if params.short_voiceover_subtitles and params.video_script:
+                with st.expander("短字幕预览", expanded=False):
+                    st.code(
+                        subtitle.format_short_voiceover_subtitles(params.video_script),
+                        language="text",
+                    )
             font_names = get_all_fonts()
             saved_font_name = config.ui.get(
                 "font_name", DEFAULT_SUBTITLE_SETTINGS["font_name"]
@@ -6718,6 +6842,7 @@ def _render_preview_cards():
     cards = preview_state.get("cards") or []
     query = html.escape(str(preview_state.get("query") or ""))
     caption_text = html.escape(str(preview_state.get("caption") or ""))
+    card_class = _preview_card_class(preview_state.get("orientation"))
     if not cards:
         st.info("没有找到可预览的 Pexels 画面")
         return
@@ -6734,7 +6859,7 @@ def _render_preview_cards():
             with columns[index % len(columns)]:
                 st.markdown(
                     f"""
-                    <a href="{page_url}" target="_blank" class="mpt-preview-card">
+                    <a href="{page_url}" target="_blank" class="{card_class}">
                       <img src="{image_url}" alt="Pexels preview frame" />
                       <span class="mpt-preview-subtitle">{caption_text}</span>
                       <span class="mpt-preview-meta">{creator} · {duration_label}</span>
@@ -6747,6 +6872,111 @@ def _render_preview_cards():
             '<a href="https://www.pexels.com" target="_blank">图片由 Pexels 提供</a>',
             unsafe_allow_html=True,
         )
+
+
+def _preview_card_class(orientation):
+    orientation = str(orientation or "").strip().lower()
+    if orientation == "square":
+        return "mpt-preview-card mpt-preview-card--square"
+    if orientation == "landscape":
+        return "mpt-preview-card mpt-preview-card--landscape"
+    return "mpt-preview-card"
+
+
+def _complete_video_script_signature(script):
+    return hashlib.sha1(str(script or "").encode("utf-8")).hexdigest()
+
+
+def _is_complete_video_step_ready(step_name, script_signature=None):
+    if not st.session_state.get(step_name):
+        return False
+    if script_signature is None:
+        return True
+    return st.session_state.get(f"{step_name}_script_signature") == script_signature
+
+
+def _mark_complete_video_step_ready(step_name, script_signature=None):
+    st.session_state[step_name] = True
+    if script_signature is not None:
+        st.session_state[f"{step_name}_script_signature"] = script_signature
+
+
+def _reset_complete_video_workflow_for_script(script):
+    script_signature = _complete_video_script_signature(script)
+    previous_signature = st.session_state.get("complete_video_current_script_signature")
+    if previous_signature == script_signature:
+        return script_signature
+
+    st.session_state["complete_video_current_script_signature"] = script_signature
+    for step_name in (
+        "complete_video_script_analyzed",
+        "complete_video_materials_matched",
+        "complete_video_audio_checked",
+        "complete_video_preview_ready",
+    ):
+        st.session_state.pop(step_name, None)
+        st.session_state.pop(f"{step_name}_script_signature", None)
+    st.session_state.pop("complete_video_script_segment_count", None)
+    st.session_state.pop("complete_video_script_segment_mode", None)
+    st.session_state.pop("complete_video_storyboard_rows", None)
+    return script_signature
+
+
+def _get_complete_video_workflow_issues(
+    params, mode, uploaded_files, uploaded_audio_file, voice_mode
+):
+    script = str(params.video_script or "").strip()
+    script_signature = _complete_video_script_signature(script)
+    issues = []
+    if not script:
+        issues.append("填写口播文案")
+    if not _is_complete_video_step_ready(
+        "complete_video_script_analyzed", script_signature
+    ):
+        issues.append("点击“识别文案”")
+
+    has_uploaded_materials = bool(
+        uploaded_files or st.session_state.get("local_video_materials", [])
+    )
+    if mode == "upload":
+        if not has_uploaded_materials:
+            issues.append("上传编号图片或视频素材")
+    elif not _is_complete_video_step_ready(
+        "complete_video_materials_matched", script_signature
+    ):
+        issues.append("点击“一键识别并搜索素材”")
+
+    if voice_mode == VOICE_MODE_UPLOAD and not uploaded_audio_file:
+        issues.append("上传配音文件")
+    if not _is_complete_video_step_ready(
+        "complete_video_audio_checked", script_signature
+    ):
+        issues.append("确认配音字幕设置")
+    if not _is_complete_video_step_ready(
+        "complete_video_preview_ready", script_signature
+    ):
+        issues.append("完成首帧预览")
+    return issues
+
+
+def _split_batch_voiceover_scripts(raw_text):
+    text = str(raw_text or "").strip()
+    if not text:
+        return []
+    normalized = re.sub(r"\r\n?", "\n", text)
+    normalized = re.sub(r"\n\s*(?:---+|###|##)\s*\n", "\n\n", normalized)
+    chunks = [
+        chunk.strip()
+        for chunk in re.split(r"\n\s*\n+", normalized)
+        if chunk.strip()
+    ]
+    if len(chunks) <= 1:
+        numbered_chunks = re.split(
+            r"(?m)^\s*(?:第?\d+[\.、:：]|[\-\*]\s+)",
+            normalized,
+        )
+        chunks = [chunk.strip() for chunk in numbered_chunks if chunk.strip()]
+    return chunks
 
 
 def _render_effect_preview_controls(params):
@@ -6773,7 +7003,7 @@ def _render_effect_preview_controls(params):
                 if not query:
                     st.warning(tr("Video Script and Subject Cannot Both Be Empty"))
                 else:
-                    orientation = VideoAspect(params.video_aspect).name
+                    orientation = _get_pexels_material_orientation(params)
                     with st.spinner("正在生成效果预览"):
                         try:
                             cards = preview_service.fetch_pexels_preview_items(
@@ -6792,16 +7022,1470 @@ def _render_effect_preview_controls(params):
                                     params.video_script,
                                     params.video_subject,
                                 ),
+                                "orientation": orientation,
                                 "cards": cards,
                             }
+                            if cards:
+                                _mark_complete_video_step_ready(
+                                    "complete_video_preview_ready",
+                                    _complete_video_script_signature(
+                                        params.video_script
+                                    ),
+                                )
                             if not cards:
                                 st.warning("没有找到可预览的 Pexels 画面")
 
     _render_preview_cards()
 
 
+def _prime_complete_video_mode_defaults(mode):
+    source = COMPLETE_VIDEO_MODE_DEFAULT_SOURCES.get(mode, "pexels")
+    fit_mode = COMPLETE_VIDEO_MODE_DEFAULT_FIT_MODES.get(
+        mode, VideoFitMode.cover.value
+    )
+    st.session_state[localized_widget_key("video_source_select")] = source
+    st.session_state[localized_widget_key("video_fit_mode_select")] = fit_mode
+    st.session_state["match_materials_to_script"] = mode in {"search", "mixed"}
+    _set_runtime_config("app", "video_source", source)
+    _set_runtime_config("ui", "video_fit_mode", fit_mode)
+    _set_runtime_config(
+        "app", "match_materials_to_script", mode in {"search", "mixed"}
+    )
+
+
+def _render_voiceover_script_workspace(params):
+    with st.container(border=True, key="complete_video_voiceover_script_box"):
+        st.write("口播文案")
+        params.video_script = st.text_area(
+            "把你的口播文案粘贴到这里",
+            help="这里是完整成片的主输入，不再需要填写视频主题或视频关键词。",
+            height=260,
+            key="video_script",
+        ).strip()
+        if params.video_script:
+            params.video_subject = params.video_script[:40]
+        else:
+            params.video_subject = ""
+
+        st.caption(
+            "字幕会基于这份口播文案生成；素材搜索会按你在下一步选择的方式分段。"
+        )
+
+
+def _get_selected_material_match_mode():
+    selected = st.session_state.get("complete_video_material_match_mode")
+    if selected in material_plan.MATERIAL_MATCH_MODES:
+        return selected
+    return None
+
+
+def _render_material_match_mode_select(key, *, label="素材对应口播"):
+    options = list(material_plan.MATERIAL_MATCH_MODES)
+    state_key = localized_widget_key(key)
+    selected_match_mode = _get_selected_material_match_mode()
+    if selected_match_mode and st.session_state.get(state_key) not in options:
+        st.session_state[state_key] = selected_match_mode
+
+    selected = st.selectbox(
+        label,
+        options=options,
+        index=None,
+        key=state_key,
+        format_func=MATERIAL_MATCH_MODE_LABELS.get,
+        placeholder="请选择素材分段规则",
+        help="先选择素材怎么对应口播；没有选择时不会识别文案或搜索素材。",
+    )
+    if selected in options:
+        st.session_state["complete_video_material_match_mode"] = selected
+        st.caption(MATERIAL_MATCH_MODE_HELP.get(selected, ""))
+    else:
+        st.info("先选择素材怎么对应口播，再识别文案。")
+    return selected
+
+
+def _get_material_shot_count():
+    return max(1, int(st.session_state.get("complete_video_shot_count", 6) or 6))
+
+
+def _render_material_shot_count_input():
+    shot_count = st.number_input(
+        "分镜镜头数",
+        min_value=1,
+        max_value=200,
+        value=_get_material_shot_count(),
+        step=1,
+        key="complete_video_shot_count_input",
+        help="你希望把完整口播拆成多少个镜头，就填多少。口播文本会连续切分并守恒。",
+    )
+    st.session_state["complete_video_shot_count"] = int(shot_count)
+    return int(shot_count)
+
+
+def _segments_to_storyboard_rows(segments):
+    return [
+        {
+            "镜头序号": segment.index,
+            "镜头标题": segment.title or segment.summary,
+            "口播文本": segment.text,
+        }
+        for segment in segments
+    ]
+
+
+def _render_storyboard_rows(rows):
+    if not rows:
+        return
+    st.dataframe(
+        rows,
+        use_container_width=True,
+        hide_index=True,
+        column_order=["镜头序号", "镜头标题", "口播文本"],
+    )
+
+
+def _get_pexels_material_orientation(params):
+    material_aspect = getattr(params, "material_aspect", None)
+    if material_aspect:
+        return VideoAspect(material_aspect).name
+    return VideoAspect(params.video_aspect).name
+
+
+def _render_pexels_material_orientation_select(params):
+    selected = stable_selectbox(
+        "素材原始比例",
+        options=list(PEXELS_MATERIAL_ORIENTATION_LABELS),
+        default_value=_saved_ui_choice(
+            "pexels_material_orientation",
+            list(PEXELS_MATERIAL_ORIENTATION_LABELS),
+            "auto",
+        ),
+        key="pexels_material_orientation_select",
+        format_func=PEXELS_MATERIAL_ORIENTATION_LABELS.get,
+        help="只影响 Pexels 搜索到的素材原始比例，不改变最终成片画布比例。比如成片 9:16，可以选择 1:1 素材并让它居中显示。",
+    )
+    _set_runtime_config("ui", "pexels_material_orientation", selected)
+    params.material_aspect = None if selected == "auto" else VideoAspect(selected)
+    return selected
+
+
+def _render_voiceover_estimate_hint(script: str):
+    if not str(script or "").strip():
+        return
+    voice_rate = st.session_state.get(localized_widget_key("voice_rate_select"))
+    if voice_rate is None:
+        voice_rate = config.ui.get("voice_rate", 1.0)
+    estimate = voiceover_estimate.estimate_voiceover_text(
+        script,
+        voice_rate=float(voice_rate or 1.0),
+    )
+    estimate_text = voiceover_estimate.format_voiceover_estimate(estimate)
+    st.markdown(
+        (
+            "<div class='voiceover-estimate-hint'>"
+            f"{html.escape(estimate_text).replace(chr(10), '<br>')}"
+            "</div>"
+        ),
+        unsafe_allow_html=True,
+    )
+
+
+def _render_voiceover_script_workspace(params):
+    with st.container(border=True, key="complete_video_voiceover_script_box"):
+        st.write("口播文案")
+        params.video_script = st.text_area(
+            "把你的口播文案粘贴到这里",
+            help="这里是完整成片的主输入，不再需要填写视频主题或视频关键词。",
+            height=260,
+            key="video_script",
+        ).strip()
+        _render_voiceover_estimate_hint(params.video_script)
+        script_signature = _reset_complete_video_workflow_for_script(
+            params.video_script
+        )
+        params.video_subject = params.video_script[:40] if params.video_script else ""
+
+        st.caption("字幕、素材匹配、配音和预览都会以这份口播文案为主线。")
+        selected_match_mode = _render_material_match_mode_select(
+            "script_material_match_mode_select",
+            label="素材分段规则",
+        )
+        shot_count = None
+        if selected_match_mode == "approx_45":
+            shot_count = _render_material_shot_count_input()
+        analyze_button = st.button(
+            "识别文案",
+            key="analyze_voiceover_script_button",
+            type="primary",
+            use_container_width=True,
+            disabled=not bool(params.video_script) or not selected_match_mode,
+        )
+        if analyze_button:
+            segments = material_plan.split_script_for_materials(
+                params.video_script,
+                mode=selected_match_mode,
+                shot_count=shot_count,
+            )
+            st.session_state["complete_video_script_segment_count"] = len(segments)
+            st.session_state["complete_video_script_segment_mode"] = selected_match_mode
+            st.session_state["complete_video_storyboard_rows"] = (
+                _segments_to_storyboard_rows(segments)
+            )
+            _mark_complete_video_step_ready(
+                "complete_video_script_analyzed", script_signature
+            )
+            st.session_state.pop("complete_video_materials_matched", None)
+            st.session_state.pop("complete_video_audio_checked", None)
+            st.session_state.pop("complete_video_preview_ready", None)
+        if _is_complete_video_step_ready(
+            "complete_video_script_analyzed", script_signature
+        ):
+            segment_mode = st.session_state.get(
+                "complete_video_script_segment_mode", selected_match_mode
+            )
+            segment_mode_label = MATERIAL_MATCH_MODE_LABELS.get(segment_mode, "未选择规则")
+            st.success(
+                f"文案已识别：按“{segment_mode_label}”规则，预计需要 {st.session_state.get('complete_video_script_segment_count', 0)} 个画面素材片段。"
+            )
+            _render_storyboard_rows(
+                st.session_state.get("complete_video_storyboard_rows", [])
+            )
+        elif params.video_script:
+            st.info("请先点击“识别文案”，再进入素材匹配。")
+
+
+def _render_local_material_preview(uploaded_files):
+    files = list(uploaded_files or [])
+    if not files and st.session_state.get("local_video_materials"):
+        st.info("当前会复用上一次已保存的本地素材。")
+        return
+    if not files:
+        st.info("上传素材后，这里会按文件名中的序号显示首批素材顺序。")
+        return
+
+    try:
+        ordered_files = material_upload.sort_uploads_by_filename_number(files)
+    except Exception:
+        ordered_files = files
+
+    with st.expander("上传素材顺序预览", expanded=True):
+        columns = st.columns(4)
+        for index, file in enumerate(ordered_files[:12], start=1):
+            suffix = Path(getattr(file, "name", "")).suffix.lower()
+            with columns[(index - 1) % len(columns)]:
+                st.caption(f"{index}. {getattr(file, 'name', 'material')}")
+                if suffix in {".jpg", ".jpeg", ".png"}:
+                    st.image(file, use_container_width=True)
+                else:
+                    st.video(file)
+        if len(ordered_files) > 12:
+            st.caption(f"还有 {len(ordered_files) - 12} 个素材会继续按序号使用。")
+
+
+def _render_mixed_local_material_uploader():
+    with st.container(border=True, key="mixed_local_materials_box"):
+        st.write("优先使用的本地素材")
+        st.caption("可上传编号图片或视频；生成时会先按文件名序号使用这些素材，不够的段落再用 Pexels 补齐。")
+        local_file_types = sorted(
+            extension.removeprefix(".") for extension in LOCAL_MATERIAL_EXTENSIONS
+        )
+        return st.file_uploader(
+            "上传混合素材",
+            type=local_file_types + [file_type.upper() for file_type in local_file_types],
+            accept_multiple_files=True,
+            key="mixed_local_materials_uploader",
+        )
+
+
+def _render_material_canvas_controls(params):
+    with st.container(border=True, key="material_canvas_controls"):
+        st.write("画面规则")
+        st.caption("这些设置会统一作用到本次成片的素材画面，避免每段都重复配置。")
+        cols = st.columns(4)
+        with cols[0]:
+            params.visual_background_mode = stable_selectbox(
+                "空白背景",
+                options=list(MATERIAL_BACKGROUND_LABELS),
+                default_value=_saved_ui_choice(
+                    "visual_background_mode",
+                    list(MATERIAL_BACKGROUND_LABELS),
+                    "black",
+                ),
+                key="visual_background_mode_select",
+                format_func=MATERIAL_BACKGROUND_LABELS.get,
+            )
+            _set_runtime_config(
+                "ui", "visual_background_mode", params.visual_background_mode
+            )
+        with cols[1]:
+            params.visual_position = stable_selectbox(
+                "画面位置",
+                options=list(MATERIAL_POSITION_LABELS),
+                default_value=_saved_ui_choice(
+                    "visual_position",
+                    list(MATERIAL_POSITION_LABELS),
+                    "center",
+                ),
+                key="visual_position_select",
+                format_func=MATERIAL_POSITION_LABELS.get,
+            )
+            _set_runtime_config("ui", "visual_position", params.visual_position)
+        with cols[2]:
+            params.image_motion_mode = stable_selectbox(
+                "图片动效",
+                options=list(MATERIAL_IMAGE_MOTION_LABELS),
+                default_value=_saved_ui_choice(
+                    "image_motion_mode",
+                    list(MATERIAL_IMAGE_MOTION_LABELS),
+                    "zoom_in",
+                ),
+                key="image_motion_mode_select",
+                format_func=MATERIAL_IMAGE_MOTION_LABELS.get,
+            )
+            _set_runtime_config("ui", "image_motion_mode", params.image_motion_mode)
+        with cols[3]:
+            st.metric("默认素材备选", MATERIAL_CANDIDATES_PER_SEGMENT)
+
+def _render_material_canvas_controls_v2(params):
+    with st.container(border=True, key="material_canvas_controls_v2"):
+        st.write("画面规则")
+        st.caption(
+            "先决定素材如何放进成片画框；留白背景和画面位置只在素材没有铺满画面时生效。"
+        )
+        fit_modes = [
+            ("填满（居中裁剪）", VideoFitMode.cover.value),
+            ("完整显示（留边）", VideoFitMode.contain.value),
+        ]
+        fit_values = [value for _, value in fit_modes]
+        row_one = st.columns(2)
+        with row_one[0]:
+            selected_fit_mode = stable_selectbox(
+                "画面填充方式",
+                options=fit_values,
+                default_value=_saved_ui_choice(
+                    "video_fit_mode",
+                    fit_values,
+                    VideoFitMode.cover.value,
+                ),
+                key="video_fit_mode_select",
+                format_func=lambda value: dict((v, label) for label, v in fit_modes)[
+                    value
+                ],
+                help="填满会裁掉边缘；完整显示会保留全图/全视频，空白处再按背景规则补齐。",
+            )
+            params.video_fit_mode = VideoFitMode(selected_fit_mode)
+            _set_runtime_config("ui", "video_fit_mode", params.video_fit_mode.value)
+        with row_one[1]:
+            visual_timing_options = {
+                "auto": ("自动跟随口播段落", 10),
+                "fast_2": ("固定 2 秒快切", 2),
+                "standard_3": ("固定 3 秒", 3),
+                "steady_5": ("固定 5 秒", 5),
+            }
+            visual_timing_mode = stable_selectbox(
+                "画面节奏",
+                options=list(visual_timing_options),
+                default_value=_saved_ui_choice(
+                    "visual_timing_mode",
+                    list(visual_timing_options),
+                    "auto",
+                ),
+                key="visual_timing_mode_select",
+                format_func=lambda value: visual_timing_options[value][0],
+                help="自动模式会给每段素材更长的展示上限，避免和“素材对应口播”的分段逻辑冲突；需要快切时再选固定秒数。",
+            )
+            _set_runtime_config("ui", "visual_timing_mode", visual_timing_mode)
+            params.video_clip_duration = 10
+            if visual_timing_mode != "auto":
+                params.video_clip_duration = visual_timing_options[
+                    visual_timing_mode
+                ][1]
+            _set_runtime_config("ui", "video_clip_duration", params.video_clip_duration)
+
+        row_two = st.columns(3)
+        with row_two[0]:
+            params.visual_background_mode = stable_selectbox(
+                "留白背景",
+                options=list(MATERIAL_BACKGROUND_LABELS),
+                default_value=_saved_ui_choice(
+                    "visual_background_mode",
+                    list(MATERIAL_BACKGROUND_LABELS),
+                    "black",
+                ),
+                key="visual_background_mode_select",
+                format_func=MATERIAL_BACKGROUND_LABELS.get,
+                help="当素材没有铺满画面时，空白区域用黑色或模糊背景补齐。",
+            )
+            _set_runtime_config(
+                "ui", "visual_background_mode", params.visual_background_mode
+            )
+        with row_two[1]:
+            params.visual_position = stable_selectbox(
+                "主画面位置",
+                options=list(MATERIAL_POSITION_LABELS),
+                default_value=_saved_ui_choice(
+                    "visual_position",
+                    list(MATERIAL_POSITION_LABELS),
+                    "center",
+                ),
+                key="visual_position_select",
+                format_func=MATERIAL_POSITION_LABELS.get,
+            )
+            _set_runtime_config("ui", "visual_position", params.visual_position)
+        with row_two[2]:
+            params.image_motion_mode = stable_selectbox(
+                "图片动效",
+                options=list(MATERIAL_IMAGE_MOTION_LABELS),
+                default_value=_saved_ui_choice(
+                    "image_motion_mode",
+                    list(MATERIAL_IMAGE_MOTION_LABELS),
+                    "zoom_in",
+                ),
+                key="image_motion_mode_select",
+                format_func=MATERIAL_IMAGE_MOTION_LABELS.get,
+            )
+            _set_runtime_config("ui", "image_motion_mode", params.image_motion_mode)
+
+
+def _render_export_settings_controls(params):
+    with st.container(border=True, key="complete_video_export_settings"):
+        st.write("导出设置")
+        video_count_options = [1, 2, 3, 4, 5]
+        params.video_count = stable_selectbox(
+            "一次导出成片数",
+            options=video_count_options,
+            default_value=_saved_ui_choice("video_count", video_count_options, 1),
+            key="video_count_select",
+            help="这是一次生成几条完整视频，不是每个片段下载几个素材。通常先保持 1。",
+        )
+        _set_runtime_config("ui", "video_count", params.video_count)
+        st.caption(
+            f"批量生成说明：本次会在同一个任务里连续生成 {params.video_count} 条完整视频，输出为 final-1.mp4、final-2.mp4 等。"
+        )
+
+
+def _render_material_segment_board(params, mode, segments, uploaded_files):
+    with st.container(border=True, key="material_segment_board"):
+        st.write("分段素材表")
+        if mode == "upload":
+            files = material_upload.sort_uploads_by_filename_number(uploaded_files or [])
+            if not files:
+                st.info("上传编号图片或视频后，这里会按序号显示素材使用顺序。")
+                return
+            rows = [
+                {
+                    "序号": index,
+                    "口播片段": "按上传素材顺序",
+                    "素材来源": "上传素材",
+                    "当前素材": getattr(file, "name", "material"),
+                    "画面规则": MATERIAL_POSITION_LABELS.get(
+                        params.visual_position, "画面居中"
+                    ),
+                }
+                for index, file in enumerate(files[:12], start=1)
+            ]
+            st.dataframe(rows, use_container_width=True, hide_index=True)
+            if len(files) > 12:
+                st.caption(f"还有 {len(files) - 12} 个素材会继续按序号使用。")
+            return
+
+        if not segments:
+            st.info("填写口播文案后，这里会生成每段口播对应的素材占位。")
+            return
+
+        source_label = {
+            "search": "Pexels 搜索",
+            "mixed": "上传优先，不足再搜索",
+        }.get(mode, "自动")
+        rows = [
+            {
+                "序号": segment.index,
+                "口播片段": segment.summary,
+                "素材来源": source_label,
+                "当前素材": "默认自动匹配",
+                "操作": "不满意时展开替换",
+            }
+            for segment in segments[:10]
+        ]
+        st.dataframe(rows, use_container_width=True, hide_index=True)
+        if len(segments) > 10:
+            st.caption(f"还有 {len(segments) - 10} 段会按同样规则自动匹配。")
+
+
+def _render_material_segment_review(
+    params,
+    segments,
+    scene,
+    visual_style,
+    mood,
+    asset_type,
+    default_terms_by_index=None,
+):
+    if not segments:
+        return {}
+
+    overrides = {}
+    default_terms_by_index = default_terms_by_index or {}
+    preview_limit = min(len(segments), 8)
+    with st.expander("按需替换素材与关键词", expanded=False):
+        st.caption(
+            "默认每段先使用 1 个素材。只有某段画面不满意时，再勾选该段修改关键词并预览 3 个备选。"
+        )
+        for segment in segments[:preview_limit]:
+            keyword = material_plan.build_default_keyword(
+                segment,
+                scene=scene,
+                visual_style=visual_style,
+                mood=mood,
+                asset_type=asset_type,
+            )
+            needs_change = st.checkbox(
+                f"{segment.index}. {segment.summary}",
+                key=f"material_segment_change_{segment.index}",
+            )
+            if not needs_change:
+                continue
+
+            st.text_input(
+                "中文关键词",
+                value=keyword["cn"],
+                key=f"material_segment_cn_{segment.index}",
+                disabled=True,
+            )
+            english_query = st.text_input(
+                "英文搜索词",
+                value=default_terms_by_index.get(
+                    segment.index,
+                    f"{keyword['en_hint']} {segment.summary}".strip(),
+                ),
+                key=f"material_segment_en_{segment.index}",
+            ).strip()
+            if english_query:
+                overrides[segment.index] = english_query
+
+            if st.button(
+                "预览这一段",
+                key=f"material_segment_preview_{segment.index}",
+                use_container_width=True,
+                type="secondary",
+            ):
+                _preview_one_material_segment(params, segment, english_query)
+
+        if len(segments) > preview_limit:
+            st.caption(f"其余 {len(segments) - preview_limit} 段默认按同样规则自动匹配。")
+
+    return overrides
+
+
+def _preview_one_material_segment(params, segment, query):
+    if params.video_source not in {"pexels", "pexels_image"}:
+        st.warning("当前分段预览先支持 Pexels 视频；图片素材会在生成时按同样关键词查找。")
+        return
+    api_key = _effective_first_material_api_key("pexels_api_keys")
+    if not api_key:
+        st.error(tr("Please Enter the Pexels API Key"))
+        return
+    if not query:
+        st.warning("请先填写英文搜索词。")
+        return
+
+    try:
+        orientation = _get_pexels_material_orientation(params)
+        if params.video_source == "pexels_image":
+            cards = preview_service.fetch_pexels_image_preview_items(
+                query,
+                api_key=api_key,
+                orientation=orientation,
+                limit=3,
+            )
+        else:
+            cards = preview_service.fetch_pexels_preview_items(
+                query,
+                api_key=api_key,
+                orientation=orientation,
+                limit=3,
+            )
+    except Exception as exc:
+        logger.warning(f"Pexels segment preview failed: {exc}")
+        st.error(f"素材预览失败：{exc}")
+        return
+
+    st.session_state["pexels_effect_preview"] = {
+        "query": query,
+        "caption": segment.text,
+        "orientation": orientation,
+        "cards": cards,
+    }
+    _render_preview_cards()
+
+
+def _render_global_material_overview(params, segments, segment_terms):
+    if params.video_source not in {"pexels", "pexels_image"}:
+        return
+    if not segments or not segment_terms:
+        return
+
+    overview_button = st.button(
+        "全局素材总览",
+        key="global_material_overview_button",
+        type="secondary",
+        use_container_width=True,
+        icon=":material/grid_view:",
+    )
+    if overview_button:
+        api_key = _effective_first_material_api_key("pexels_api_keys")
+        if not api_key:
+            st.error(tr("Please Enter the Pexels API Key"))
+        else:
+            orientation = _get_pexels_material_orientation(params)
+            overview_cards = []
+            with st.spinner("正在预览所有分段默认素材"):
+                for segment, query in zip(segments, segment_terms):
+                    try:
+                        if params.video_source == "pexels_image":
+                            cards = preview_service.fetch_pexels_image_preview_items(
+                                query,
+                                api_key=api_key,
+                                orientation=orientation,
+                                limit=1,
+                            )
+                        else:
+                            cards = preview_service.fetch_pexels_preview_items(
+                                query,
+                                api_key=api_key,
+                                orientation=orientation,
+                                limit=1,
+                            )
+                    except Exception as exc:
+                        logger.warning(
+                            f"Pexels global material overview failed: {exc}"
+                        )
+                        cards = []
+                    overview_cards.append(
+                        {
+                            "segment": segment,
+                            "query": query,
+                            "orientation": orientation,
+                            "card": cards[0] if cards else None,
+                        }
+                    )
+            st.session_state["global_material_overview_cards"] = overview_cards
+
+    overview_cards = st.session_state.get("global_material_overview_cards", [])
+    if not overview_cards:
+        return
+
+    with st.expander("全局素材总览 · 默认素材首帧", expanded=True):
+        st.caption("每个分段默认显示 1 个素材；视频展示首帧，图片展示图片。")
+        columns = st.columns(4)
+        for index, item in enumerate(overview_cards):
+            segment = item.get("segment")
+            card = item.get("card") or {}
+            card_class = _preview_card_class(item.get("orientation"))
+            query = html.escape(str(item.get("query") or ""))
+            image_url = html.escape(str(card.get("image_url") or ""))
+            page_url = html.escape(str(card.get("page_url") or "https://www.pexels.com"))
+            creator = html.escape(str(card.get("creator") or "Pexels"))
+            duration = card.get("duration")
+            duration_label = f"首帧 · {duration}s" if duration else "图片"
+            segment_label = html.escape(
+                f"{getattr(segment, 'index', index + 1)}. {getattr(segment, 'summary', '')}"
+            )
+            with columns[index % len(columns)]:
+                if image_url:
+                    st.markdown(
+                        f"""
+                        <a href="{page_url}" target="_blank" class="{card_class}">
+                          <img src="{image_url}" alt="Pexels material overview" />
+                          <span class="mpt-preview-subtitle">{segment_label}</span>
+                          <span class="mpt-preview-meta">{duration_label} · {creator}</span>
+                          <span class="mpt-preview-meta">{query}</span>
+                        </a>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+                else:
+                    st.caption(segment_label)
+                    st.warning("未找到默认素材")
+
+
+def _render_material_planning_controls(params, mode):
+    if mode not in {"search", "mixed"}:
+        return []
+
+    with st.container(border=True, key="complete_video_material_planning_box"):
+        st.write("素材匹配")
+        cols = st.columns(3)
+        with cols[0]:
+            match_mode = _render_material_match_mode_select(
+                "material_match_mode_select",
+                label="素材对应口播",
+            )
+        with cols[1]:
+            style = stable_selectbox(
+                "素材风格",
+                options=list(material_plan.MATERIAL_SEARCH_STYLES),
+                default_value="real_life",
+                key="material_search_style_select",
+                format_func=MATERIAL_SEARCH_STYLE_LABELS.get,
+            )
+        with cols[2]:
+            asset_type = stable_selectbox(
+                "素材类型",
+                options=list(material_plan.MATERIAL_ASSET_TYPES),
+                default_value="auto",
+                key="material_asset_type_select",
+                format_func=MATERIAL_ASSET_TYPE_LABELS.get,
+            )
+
+        if asset_type == "image":
+            params.video_source = "pexels_image"
+            st.session_state[localized_widget_key("video_source_select")] = "pexels_image"
+            _set_runtime_config("app", "video_source", "pexels_image")
+        elif asset_type == "video" and params.video_source == "pexels_image":
+            params.video_source = "pexels"
+            st.session_state[localized_widget_key("video_source_select")] = "pexels"
+            _set_runtime_config("app", "video_source", "pexels")
+
+        segments = []
+        if match_mode:
+            segments = material_plan.split_script_for_materials(
+                params.video_script or params.video_subject,
+                mode=match_mode,
+                shot_count=_get_material_shot_count(),
+            )
+        review_level = material_plan.estimate_material_review_level(len(segments))
+        params.match_materials_to_script = True
+        _set_runtime_config("app", "match_materials_to_script", True)
+        params.video_concat_mode = VideoConcatMode.sequential
+
+        metric_cols = st.columns(3)
+        metric_cols[0].metric("预计素材段数", len(segments))
+        metric_cols[1].metric("每段默认备选", MATERIAL_CANDIDATES_PER_SEGMENT)
+        metric_cols[2].metric("人工展开", "按需")
+        if review_level == "long":
+            st.warning("文案较长，建议先默认生成，再只替换不满意的片段。")
+        elif review_level == "medium":
+            st.info("段落较多，页面默认只展示前 8 段摘要，避免过长。")
+
+        if segments:
+            with st.expander("分段摘要", expanded=False):
+                _render_storyboard_rows(_segments_to_storyboard_rows(segments[:8]))
+                if len(segments) > 8:
+                    st.caption(f"还有 {len(segments) - 8} 段会自动匹配素材。")
+        else:
+            st.info("先填写口播文案，系统会自动生成素材段落。")
+
+        overrides = _render_material_segment_review(params, segments, style, asset_type)
+        custom_terms = material_plan.collect_custom_search_terms(segments, overrides)
+        if custom_terms:
+            params.video_terms = ", ".join(custom_terms)
+            st.session_state["video_terms"] = params.video_terms
+
+        return segments
+
+
+def _render_material_planning_controls_v2(params, mode):
+    if mode not in {"search", "mixed"}:
+        return []
+
+    with st.container(border=True, key="complete_video_material_planning_box_v2"):
+        st.write("素材匹配")
+        base_cols = st.columns(2)
+        with base_cols[0]:
+            match_mode = _render_material_match_mode_select(
+                "material_match_mode_select",
+                label="素材对应口播",
+            )
+        with base_cols[1]:
+            asset_type = stable_selectbox(
+                "素材类型",
+                options=list(material_plan.MATERIAL_ASSET_TYPES),
+                default_value="auto",
+                key="material_asset_type_select",
+                format_func=MATERIAL_ASSET_TYPE_LABELS.get,
+            )
+
+        with st.expander("Pexels 搜索筛选", expanded=True):
+            filter_cols = st.columns(4)
+            with filter_cols[0]:
+                search_scene = stable_selectbox(
+                    "素材场景",
+                    options=list(material_plan.MATERIAL_SEARCH_SCENES),
+                    default_value="daily_life",
+                    key="material_search_scene_select",
+                    format_func=MATERIAL_SEARCH_SCENE_LABELS.get,
+                )
+            with filter_cols[1]:
+                visual_style = stable_selectbox(
+                    "画面风格",
+                    options=list(material_plan.MATERIAL_VISUAL_STYLES),
+                    default_value="real_life",
+                    key="material_visual_style_select",
+                    format_func=MATERIAL_VISUAL_STYLE_LABELS.get,
+                )
+            with filter_cols[2]:
+                search_mood = stable_selectbox(
+                    "情绪调性",
+                    options=list(material_plan.MATERIAL_SEARCH_MOODS),
+                    default_value="neutral",
+                    key="material_mood_select",
+                    format_func=MATERIAL_MOOD_LABELS.get,
+                )
+            with filter_cols[3]:
+                _render_pexels_material_orientation_select(params)
+
+        script_signature = _complete_video_script_signature(params.video_script)
+        script_ready = _is_complete_video_step_ready(
+            "complete_video_script_analyzed", script_signature
+        )
+        if not script_ready:
+            st.info("请先到“口播文案”点击“识别文案”，再搜索素材。")
+        match_button = st.button(
+            "一键识别并搜索素材",
+            key="match_materials_from_script_button",
+            type="primary",
+            use_container_width=True,
+            disabled=not script_ready or not match_mode,
+        )
+
+        if asset_type == "image":
+            params.video_source = "pexels_image"
+            st.session_state[localized_widget_key("video_source_select")] = "pexels_image"
+            _set_runtime_config("app", "video_source", "pexels_image")
+        elif asset_type == "video" and params.video_source == "pexels_image":
+            params.video_source = "pexels"
+            st.session_state[localized_widget_key("video_source_select")] = "pexels"
+            _set_runtime_config("app", "video_source", "pexels")
+
+        segments = []
+        if match_mode:
+            segments = material_plan.split_script_for_materials(
+                params.video_script or params.video_subject,
+                mode=match_mode,
+                shot_count=_get_material_shot_count(),
+            )
+        review_level = material_plan.estimate_material_review_level(len(segments))
+        params.match_materials_to_script = True
+        _set_runtime_config("app", "match_materials_to_script", True)
+        params.video_concat_mode = VideoConcatMode.sequential
+
+        metric_cols = st.columns(3)
+        metric_cols[0].metric("预计素材段数", len(segments))
+        metric_cols[1].metric("每段默认备选", MATERIAL_CANDIDATES_PER_SEGMENT)
+        metric_cols[2].metric("人工展开", "按需")
+        if review_level == "long":
+            st.warning("文案较长，建议先默认生成，再只替换不满意的片段。")
+        elif review_level == "medium":
+            st.info("段落较多，页面默认只展示前 8 段摘要，避免过长。")
+
+        if segments:
+            with st.expander("分段摘要", expanded=False):
+                _render_storyboard_rows(_segments_to_storyboard_rows(segments[:8]))
+                if len(segments) > 8:
+                    st.caption(f"还有 {len(segments) - 8} 段会自动匹配素材。")
+        else:
+            st.info("先填写口播文案，系统会自动生成素材段落。")
+
+        segment_terms = material_plan.build_segment_search_terms(
+            segments,
+            scene=search_scene,
+            visual_style=visual_style,
+            mood=search_mood,
+            asset_type=asset_type,
+        )
+        default_terms_by_index = {
+            segment.index: term for segment, term in zip(segments, segment_terms)
+        }
+        overrides = _render_material_segment_review(
+            params,
+            segments,
+            search_scene,
+            visual_style,
+            search_mood,
+            asset_type,
+            default_terms_by_index,
+        )
+        if overrides:
+            segment_terms = material_plan.build_segment_search_terms(
+                segments,
+                scene=search_scene,
+                visual_style=visual_style,
+                mood=search_mood,
+                asset_type=asset_type,
+                overrides=overrides,
+            )
+        if segment_terms:
+            params.video_terms = ", ".join(segment_terms)
+            st.session_state["video_terms"] = params.video_terms
+            _render_global_material_overview(params, segments, segment_terms)
+            if match_button:
+                _mark_complete_video_step_ready(
+                    "complete_video_materials_matched", script_signature
+                )
+        if _is_complete_video_step_ready(
+            "complete_video_materials_matched", script_signature
+        ):
+            st.success("素材已按当前文案生成关键词并完成默认匹配。")
+
+        return segments
+
+
+def _render_batch_voiceover_workspace_legacy(params):
+    st.subheader("批量口播")
+    st.caption(
+        "批量模式用于多条独立口播各生成一条视频。第一版使用统一素材搜索、统一系统配音和统一字幕设置；需要逐条上传素材或配音时，用单条精修。"
+    )
+    raw_scripts = st.text_area(
+        "批量口播文案",
+        height=260,
+        key="batch_voiceover_scripts",
+        help="每条口播用空行、---、### 或编号分隔。",
+    )
+    scripts = st.session_state.get("batch_voiceover_items", [])
+    if st.button(
+        "批量识别口播任务",
+        key="batch_analyze_scripts_button",
+        type="primary",
+        use_container_width=True,
+    ):
+        scripts = [
+            {"index": index, "script": script, "summary": script[:36]}
+            for index, script in enumerate(
+                _split_batch_voiceover_scripts(raw_scripts), start=1
+            )
+        ]
+        st.session_state["batch_voiceover_items"] = scripts
+
+    if not scripts:
+        st.info("先粘贴多条口播文案并点击“批量识别口播任务”。")
+        return False
+
+    with st.container(border=True, key="batch_shared_settings_box"):
+        st.write("批量统一设置")
+        cols = st.columns(3)
+        with cols[0]:
+            batch_asset_type = stable_selectbox(
+                "素材类型",
+                options=["video", "image"],
+                default_value="video",
+                key="batch_material_asset_type_select",
+                format_func={"video": "Pexels 视频", "image": "Pexels 图片"}.get,
+            )
+        with cols[1]:
+            batch_match_mode = stable_selectbox(
+                "素材对应口播",
+                options=list(material_plan.MATERIAL_MATCH_MODES),
+                default_value="approx_45",
+                key="batch_material_match_mode_select",
+                format_func=MATERIAL_MATCH_MODE_LABELS.get,
+            )
+        with cols[2]:
+            st.metric("每条口播输出", "1 条视频")
+
+        params.video_source = "pexels_image" if batch_asset_type == "image" else "pexels"
+        params.match_materials_to_script = True
+        params.video_concat_mode = VideoConcatMode.sequential
+        params.video_count = 1
+        if batch_asset_source == "pexels":
+            _render_pexels_material_orientation_select(params)
+        _render_material_canvas_controls_v2(params)
+        audio_cols = st.columns(2)
+        uploaded_audio_file, uploaded_bgm_file, voice_mode = _render_audio_settings(
+            audio_cols[0], params
+        )
+        _render_subtitle_settings(audio_cols[1], params)
+        if voice_mode == VOICE_MODE_UPLOAD:
+            st.warning("批量口播暂不支持统一上传配音；请切回系统配音，或用单条精修逐条处理。")
+
+    rows = []
+    ready_items = []
+    for item in scripts:
+        segments = material_plan.split_script_for_materials(
+            item["script"],
+            mode=batch_match_mode,
+        )
+        ready = bool(item["script"].strip()) and voice_mode != VOICE_MODE_UPLOAD
+        if ready:
+            ready_items.append(item)
+        rows.append(
+            {
+                "序号": item["index"],
+                "口播开头": item["summary"],
+                "字数": len(item["script"]),
+                "预计素材段": len(segments),
+                "状态": "可生成" if ready else "待处理",
+            }
+        )
+    st.dataframe(rows, use_container_width=True, hide_index=True)
+
+    with st.expander("按条展开调整关键词", expanded=False):
+        for item in scripts[:20]:
+            st.text_input(
+                f"{item['index']}. 英文搜索关键词（可选）",
+                value="",
+                key=f"batch_task_terms_{item['index']}",
+                placeholder="留空则按文案自动生成",
+            )
+        if len(scripts) > 20:
+            st.caption(f"还有 {len(scripts) - 20} 条将使用自动关键词。")
+
+    can_submit = bool(ready_items) and voice_mode != VOICE_MODE_UPLOAD
+    submit_batch = st.button(
+        f"生成全部已准备任务（{len(ready_items)} 条）",
+        key="batch_generate_ready_tasks_button",
+        type="primary",
+        use_container_width=True,
+        disabled=not can_submit,
+    )
+    if not submit_batch:
+        return False
+
+    if params.video_source in {"pexels", "pexels_image"} and not config.app.get(
+        "pexels_api_keys", ""
+    ):
+        st.error(tr("Please Enter the Pexels API Key"))
+        return False
+
+    _save_runtime_config()
+    for item in ready_items:
+        task_id = str(uuid4())
+        batch_params = params.model_copy(deep=True)
+        batch_params.video_script = item["script"]
+        batch_params.video_subject = item["summary"]
+        batch_params.video_count = 1
+        override_terms = st.session_state.get(f"batch_task_terms_{item['index']}", "")
+        if str(override_terms or "").strip():
+            batch_params.video_terms = str(override_terms).strip()
+        _add_active_generation_task(task_id, subject=batch_params.video_subject)
+        webui_task.submit_generation(
+            task_id=task_id,
+            params=batch_params,
+            capture_logs=not config.ui.get("hide_log", False),
+        )
+    st.success(f"已提交 {len(ready_items)} 条独立口播视频任务。")
+    return True
+
+
+def _batch_task_script_key(index):
+    return f"batch_task_{index}_script"
+
+
+def _batch_task_materials_key(index):
+    return f"batch_task_{index}_materials"
+
+
+def _batch_queue_task_is_finished(entry):
+    task_id = entry.get("task_id")
+    if not task_id:
+        return False
+    try:
+        task = sm.state.get_task(task_id) or {}
+    except Exception as exc:
+        logger.warning(f"failed to read batch queue task state: {task_id}, {exc}")
+        return False
+
+    state = _normalize_task_state(task.get("state"))
+    return state in {const.TASK_STATE_COMPLETE, const.TASK_STATE_FAILED} or bool(
+        task.get("videos")
+    )
+
+
+def _advance_batch_voiceover_queue():
+    queue_entries = st.session_state.get("batch_voiceover_queue_entries", [])
+    if not queue_entries:
+        return
+
+    running_exists = False
+    for entry in queue_entries:
+        if entry.get("status") != "running":
+            continue
+        if _batch_queue_task_is_finished(entry):
+            task = sm.state.get_task(entry.get("task_id")) or {}
+            state = _normalize_task_state(task.get("state"))
+            if state == const.TASK_STATE_FAILED:
+                entry["status"] = "failed"
+            else:
+                entry["status"] = "complete"
+        else:
+            running_exists = True
+
+    if running_exists:
+        st.session_state["batch_voiceover_queue_entries"] = queue_entries
+        return
+
+    for entry in queue_entries:
+        if entry.get("status") != "queued":
+            continue
+        task_id = entry["task_id"]
+        params_for_task = entry.get("params")
+        if params_for_task is None:
+            entry["status"] = "failed"
+            continue
+        try:
+            _add_active_generation_task(task_id, subject=entry.get("label"))
+            webui_task.submit_generation(
+                task_id=task_id,
+                params=params_for_task,
+                capture_logs=not config.ui.get("hide_log", False),
+            )
+            entry["status"] = "running"
+        except Exception as exc:
+            _remove_active_generation_task(task_id)
+            logger.error(f"failed to submit queued batch task: {task_id}, {exc}")
+            entry["status"] = "failed"
+        break
+
+    st.session_state["batch_voiceover_queue_entries"] = queue_entries
+
+
+@st.fragment(run_every="2s")
+def _render_batch_task_progress():
+    _advance_batch_voiceover_queue()
+    task_ids = st.session_state.get("batch_submitted_task_ids", [])
+    if not task_ids:
+        return
+
+    queue_entries = st.session_state.get("batch_voiceover_queue_entries", [])
+    queue_status_by_task_id = {
+        entry.get("task_id"): entry.get("status") for entry in queue_entries
+    }
+    with st.container(border=True, key="batch_task_progress_box"):
+        st.write("批量任务进度")
+        st.caption("批量任务会加入队列按顺序生成，后台一次只运行一个任务，避免卡顿或失败。")
+        for item in task_ids:
+            task_id = item.get("task_id")
+            label = item.get("label") or task_id
+            queue_status = queue_status_by_task_id.get(task_id, item.get("status"))
+            try:
+                task = sm.state.get_task(task_id) or {}
+            except Exception as exc:
+                logger.warning(f"failed to read batch task progress: {task_id}, {exc}")
+                task = {}
+            state = _normalize_task_state(task.get("state"))
+            progress = max(0, min(100, int(task.get("progress", 0) or 0)))
+            if queue_status == "queued":
+                status = "等待中"
+            elif queue_status == "failed":
+                status = tr("Task Status Failed")
+            elif queue_status == "complete":
+                status = tr("Task Status Complete")
+            else:
+                status = _task_state_label(state, bool(task.get("videos")))
+            st.caption(f"{label} · {status}")
+            st.progress(progress, text=f"{progress}%")
+
+
+def _render_batch_voiceover_workspace(params):
+    st.subheader("批量口播")
+    st.caption(
+        "先确定本批次需要几个任务，再逐条展开配置。每条任务独立排队生成，不会和单条精修状态冲突。"
+    )
+    setup_cols = st.columns([1, 2])
+    with setup_cols[0]:
+        task_count = stable_selectbox(
+            "本批次任务数",
+            options=list(range(1, 21)),
+            default_value=3,
+            key="batch_task_count_select",
+        )
+    with setup_cols[1]:
+        create_cards = st.button(
+            "创建批量任务",
+            key="create_batch_task_cards_button",
+            type="primary",
+            use_container_width=True,
+        )
+    if create_cards:
+        st.session_state["batch_voiceover_task_cards"] = [
+            {"index": index} for index in range(1, int(task_count) + 1)
+        ]
+        st.session_state["batch_submitted_task_ids"] = []
+
+    cards = st.session_state.get("batch_voiceover_task_cards", [])
+    if not cards:
+        st.info("先选择任务数量并点击“创建批量任务”。")
+        _render_batch_task_progress()
+        return False
+
+    with st.container(border=True, key="batch_shared_settings_box"):
+        st.write("批量统一设置")
+        cols = st.columns(3)
+        with cols[0]:
+            batch_asset_source = stable_selectbox(
+                "批量素材来源",
+                options=["pexels", "grouped_upload"],
+                default_value="pexels",
+                key="batch_material_source_select",
+                format_func={
+                    "pexels": "Pexels 自动搜索",
+                    "grouped_upload": "按任务上传素材",
+                }.get,
+            )
+        with cols[1]:
+            batch_asset_type = stable_selectbox(
+                "素材类型",
+                options=["video", "image"],
+                default_value="video",
+                key="batch_material_asset_type_select",
+                format_func={"video": "视频", "image": "图片"}.get,
+            )
+        with cols[2]:
+            batch_match_mode = stable_selectbox(
+                "素材对应口播",
+                options=list(material_plan.MATERIAL_MATCH_MODES),
+                default_value="approx_45",
+                key="batch_material_match_mode_select",
+                format_func=MATERIAL_MATCH_MODE_LABELS.get,
+            )
+        params.video_source = (
+            "local"
+            if batch_asset_source == "grouped_upload"
+            else ("pexels_image" if batch_asset_type == "image" else "pexels")
+        )
+        params.match_materials_to_script = True
+        params.video_concat_mode = VideoConcatMode.sequential
+        params.video_count = 1
+        _render_material_canvas_controls_v2(params)
+        audio_cols = st.columns(2)
+        uploaded_audio_file, uploaded_bgm_file, voice_mode = _render_audio_settings(
+            audio_cols[0], params
+        )
+        _render_subtitle_settings(audio_cols[1], params)
+        if voice_mode == VOICE_MODE_UPLOAD:
+            st.warning("批量任务暂不支持统一上传配音。请使用系统配音，或切回单条精修逐条上传配音。")
+
+    local_file_types = sorted(
+        extension.removeprefix(".") for extension in LOCAL_MATERIAL_EXTENSIONS
+    )
+    rows = []
+    ready_items = []
+    for card in cards:
+        index = card["index"]
+        script_key = _batch_task_script_key(index)
+        materials_key = _batch_task_materials_key(index)
+        with st.expander(f"任务 {index}", expanded=False):
+            script_text = st.text_area(
+                "口播文案",
+                height=180,
+                key=script_key,
+            ).strip()
+            if batch_asset_source == "grouped_upload":
+                st.file_uploader(
+                    "上传该任务素材",
+                    type=local_file_types
+                    + [file_type.upper() for file_type in local_file_types],
+                    accept_multiple_files=True,
+                    key=materials_key,
+                    help="这里上传的素材只属于当前任务。",
+                )
+            else:
+                st.text_input(
+                    "英文搜索关键词（可选）",
+                    value="",
+                    key=f"batch_task_terms_{index}",
+                    placeholder="留空则按口播文案自动生成",
+                )
+        script_text = str(st.session_state.get(script_key, "") or "").strip()
+        uploaded_materials = st.session_state.get(materials_key, []) or []
+        segments = material_plan.split_script_for_materials(
+            script_text,
+            mode=batch_match_mode,
+        )
+        has_materials = batch_asset_source != "grouped_upload" or bool(uploaded_materials)
+        ready = bool(script_text) and has_materials and voice_mode != VOICE_MODE_UPLOAD
+        if ready:
+            ready_items.append(
+                {
+                    "index": index,
+                    "script": script_text,
+                    "summary": script_text[:36],
+                    "materials": uploaded_materials,
+                }
+            )
+        rows.append(
+            {
+                "任务": index,
+                "口播": script_text[:24] if script_text else "未填写口播",
+                "素材": len(uploaded_materials)
+                if batch_asset_source == "grouped_upload"
+                else "Pexels",
+                "预计素材段": len(segments),
+                "状态": "可生成" if ready else "待配置",
+            }
+        )
+    st.dataframe(rows, use_container_width=True, hide_index=True)
+
+    can_submit = bool(ready_items) and voice_mode != VOICE_MODE_UPLOAD
+    submit_batch = st.button(
+        f"生成全部可生成任务（{len(ready_items)} 条）",
+        key="batch_generate_ready_tasks_button",
+        type="primary",
+        use_container_width=True,
+        disabled=not can_submit,
+    )
+    if submit_batch:
+        if params.video_source in {"pexels", "pexels_image"} and not config.app.get(
+            "pexels_api_keys", ""
+        ):
+            st.error(tr("Please Enter the Pexels API Key"))
+        else:
+            _save_runtime_config()
+            submitted = []
+            queue_entries = []
+            for item in ready_items:
+                task_id = str(uuid4())
+                batch_params = params.model_copy(deep=True)
+                batch_params.video_script = item["script"]
+                batch_params.video_subject = item["summary"]
+                batch_params.video_count = 1
+                override_terms = st.session_state.get(
+                    f"batch_task_terms_{item['index']}", ""
+                )
+                if str(override_terms or "").strip():
+                    batch_params.video_terms = str(override_terms).strip()
+                if params.video_source == "local":
+                    local_videos_dir = utils.storage_dir("local_videos", create=True)
+                    batch_params.video_materials = []
+                    for file in material_upload.sort_uploads_by_filename_number(
+                        item["materials"]
+                    ):
+                        try:
+                            file_path = _build_uploaded_file_path(
+                                file,
+                                local_videos_dir,
+                                LOCAL_MATERIAL_EXTENSIONS,
+                                "batch-material",
+                            )
+                        except ValueError:
+                            st.error(tr("Unsupported Upload File Type"))
+                            return False
+                        with open(file_path, "wb") as output:
+                            output.write(file.getbuffer())
+                        m = MaterialInfo()
+                        m.provider = "local"
+                        m.url = file_path
+                        batch_params.video_materials.append(m)
+                label = f"任务 {item['index']} · {item['summary']}"
+                queue_entries.append(
+                    {
+                        "task_id": task_id,
+                        "label": label,
+                        "params": batch_params,
+                        "status": "queued",
+                    }
+                )
+                submitted.append(
+                    {
+                        "task_id": task_id,
+                        "label": label,
+                    }
+                )
+            st.session_state["batch_submitted_task_ids"] = submitted
+            st.session_state["batch_voiceover_queue_entries"] = queue_entries
+            st.success(f"已加入 {len(submitted)} 条任务，后台会按队列顺序生成。")
+            _render_batch_task_progress()
+            return True
+
+    _render_batch_task_progress()
+    return False
+
+
+def _render_complete_video_workspace(params):
+    st.subheader("完整视频生成")
+    entry_mode = st.segmented_control(
+        "完整视频入口",
+        options=list(COMPLETE_VIDEO_ENTRY_LABELS),
+        format_func=COMPLETE_VIDEO_ENTRY_LABELS.get,
+        key="complete_video_entry_mode",
+        default="single",
+    )
+    if entry_mode == "batch":
+        return _render_batch_voiceover_workspace(params)
+
+    mode = st.segmented_control(
+        "成片方式",
+        options=list(COMPLETE_VIDEO_MODE_LABELS),
+        format_func=COMPLETE_VIDEO_MODE_LABELS.get,
+        key="complete_video_mode",
+        default="upload",
+    )
+    mode = mode or "upload"
+    previous_mode = st.session_state.get("complete_video_mode_previous")
+    if previous_mode != mode:
+        _prime_complete_video_mode_defaults(mode)
+        st.session_state["complete_video_mode_previous"] = mode
+    if mode in {"search", "mixed"}:
+        st.session_state["match_materials_to_script"] = True
+        _set_runtime_config("app", "match_materials_to_script", True)
+
+    mode_help = {
+        "upload": "适合你已经准备好编号图片或视频的口播成片。",
+        "search": "适合只提供口播文案，由系统按段落查找 Pexels 视频或图片。",
+        "mixed": "适合先用你上传的素材，不够的片段再用 Pexels 补齐。",
+    }
+    st.caption(mode_help.get(mode, ""))
+
+    (
+        complete_video_script_tab,
+        complete_video_material_tab,
+        complete_video_audio_tab,
+        complete_video_export_tab,
+    ) = st.tabs(["1 · 口播文案", "2 · 素材与画面", "3 · 配音字幕音乐", "4 · 预览导出"])
+
+    with complete_video_script_tab:
+        _render_voiceover_script_workspace(params)
+
+    with complete_video_material_tab:
+        uploaded_files = _render_video_settings(st.container(), params, compact=True)
+        _render_material_canvas_controls_v2(params)
+        if mode == "mixed":
+            uploaded_files = _render_mixed_local_material_uploader()
+        segments = _render_material_planning_controls_v2(params, mode)
+        _render_material_segment_board(params, mode, segments, uploaded_files)
+
+    with complete_video_audio_tab:
+        audio_cols = st.columns(2)
+        uploaded_audio_file, uploaded_bgm_file, voice_mode = _render_audio_settings(
+            audio_cols[0], params
+        )
+        _render_subtitle_settings(audio_cols[1], params)
+        script_signature = _complete_video_script_signature(params.video_script)
+        audio_ready = voice_mode != VOICE_MODE_UPLOAD or bool(uploaded_audio_file)
+        audio_check_button = st.button(
+            "确认配音字幕设置",
+            key="confirm_audio_subtitle_workflow_button",
+            type="primary",
+            use_container_width=True,
+            disabled=not bool(params.video_script) or not audio_ready,
+        )
+        if audio_check_button:
+            _mark_complete_video_step_ready(
+                "complete_video_audio_checked", script_signature
+            )
+        if _is_complete_video_step_ready(
+            "complete_video_audio_checked", script_signature
+        ):
+            st.success("配音和字幕设置已确认。")
+        elif voice_mode == VOICE_MODE_UPLOAD and not uploaded_audio_file:
+            st.info("上传配音模式需要先上传配音文件，再确认配音字幕设置。")
+
+    with complete_video_export_tab:
+        _render_export_settings_controls(params)
+        _render_local_material_preview(uploaded_files)
+        generation_submitted = _render_generation_controls(
+            params,
+            mode,
+            uploaded_files,
+            uploaded_audio_file,
+            uploaded_bgm_file,
+            voice_mode,
+        )
+
+    return generation_submitted
+
+
 def _render_generation_controls(
-    params, uploaded_files, uploaded_audio_file, uploaded_bgm_file, voice_mode
+    params, mode, uploaded_files, uploaded_audio_file, uploaded_bgm_file, voice_mode
 ):
     """
     校验生成依赖、提交任务，并渲染日志与成片结果。
@@ -6836,12 +8520,30 @@ def _render_generation_controls(
 
     _render_settings_transfer(params)
     _render_effect_preview_controls(params)
+    workflow_issues = _get_complete_video_workflow_issues(
+        params, mode, uploaded_files, uploaded_audio_file, voice_mode
+    )
+    with st.container(border=True, key="complete_video_workflow_check"):
+        st.write("流程检查")
+        st.caption(
+            f"本次会生成 {params.video_count} 条完整视频；这是同一个任务里的多条成片，不是每段素材数量。"
+        )
+        if workflow_issues:
+            st.warning("生成前还需要完成：" + " / ".join(workflow_issues))
+        else:
+            st.success("所有模块已检查，可以生成完整视频。")
 
+    generate_button_label = (
+        tr("Generate Video")
+        if int(params.video_count or 1) == 1
+        else f"生成 {params.video_count} 条完整视频"
+    )
     start_button = st.button(
-        tr("Generate Video"),
+        generate_button_label,
         use_container_width=True,
         type="primary",
         key="generate_video_button",
+        disabled=bool(workflow_issues),
         on_click=_prepare_generation_task,
     )
     render_onboarding_tour()
@@ -6859,168 +8561,21 @@ def _render_generation_controls(
 
         if params.video_source not in [
             "pexels",
-            "hybrid",
-            "pixabay",
-            "coverr",
-            "wavespeed",
-            "volcengine_seedance",
-            "ofox",
-            "grok",
-            "metaso_minimax",
-            "loomloom",
-            "openai_image",
+            "pexels_image",
             "local",
         ]:
             _remove_active_generation_task(task_id)
             st.error(tr("Please Select a Valid Video Source"))
             st.stop()
 
-        if params.video_source == "pexels" and not config.app.get(
+        if params.video_source in {"pexels", "pexels_image"} and not config.app.get(
             "pexels_api_keys", ""
         ):
             _remove_active_generation_task(task_id)
             st.error(tr("Please Enter the Pexels API Key"))
-            st.stop()
-
-        if params.video_source == "hybrid" and not config.app.get(
-            "pexels_api_keys", ""
-        ):
-            _remove_active_generation_task(task_id)
-            st.error(tr("Please Enter the Pexels API Key"))
-            st.stop()
-
-        if params.video_source == "pixabay" and not config.app.get(
-            "pixabay_api_keys", ""
-        ):
-            _remove_active_generation_task(task_id)
-            st.error(tr("Please Enter the Pixabay API Key"))
-            st.stop()
-
-        if params.video_source == "coverr" and not config.app.get(
-            "coverr_api_keys", ""
-        ):
-            _remove_active_generation_task(task_id)
-            st.error(tr("Please Enter the Coverr API Key"))
-            st.stop()
-
-        if params.video_source == "wavespeed" and not config.app.get(
-            "wavespeed_api_keys", ""
-        ):
-            _remove_active_generation_task(task_id)
-            st.error(tr("Please Enter the WaveSpeed API Key"))
-            st.stop()
-
-        if params.video_source == "wavespeed" and not st.session_state.get(
-            "wavespeed_confirm_charge", False
-        ):
-            _remove_active_generation_task(task_id)
-            st.error(tr("Confirm WaveSpeed Charge Required"))
-            st.stop()
-
-        if params.video_source == "volcengine_seedance" and not (
-            volcengine_seedance.is_enabled(
-                config.snapshot_config_with_pending(config.app)
-            )
-        ):
-            _remove_active_generation_task(task_id)
-            st.error(tr("Please Enter the Volcano Engine Ark API Key"))
-            st.stop()
-
-        if params.video_source == "volcengine_seedance" and not st.session_state.get(
-            "volcengine_seedance_confirm_charge", False
-        ):
-            _remove_active_generation_task(task_id)
-            st.error(tr("Confirm Volcano Engine Seedance Charge Required"))
-            st.stop()
-
-        if params.video_source == "grok" and not (
-            grok.is_enabled(config.snapshot_config_with_pending(config.app))
-        ):
-            _remove_active_generation_task(task_id)
-            st.error("请先在基础设置中填写 Grok API Key")
-            st.stop()
-
-        if params.video_source == "grok" and not st.session_state.get(
-            "grok_confirm_charge", False
-        ):
-            _remove_active_generation_task(task_id)
-            st.error("请先确认使用 Grok 付费生成视频")
-            st.stop()
-
-        if params.video_source == "ofox" and not (
-            ofox.is_enabled(config.snapshot_config_with_pending(config.app))
-        ):
-            _remove_active_generation_task(task_id)
-            st.error(tr("Please Enter the OFox API Key"))
-            st.stop()
-
-        if params.video_source == "ofox" and not st.session_state.get(
-            "ofox_confirm_charge", False
-        ):
-            _remove_active_generation_task(task_id)
-            st.error(tr("Confirm OFox Charge Required"))
-            st.stop()
-
-        if params.video_source == "metaso_minimax" and not (
-            metaso_minimax.is_enabled(
-                config.snapshot_config_with_pending(config.app)
-            )
-        ):
-            _remove_active_generation_task(task_id)
-            st.error(tr("Please Enter the Metaso MiniMax API Key"))
-            st.stop()
-
-        if params.video_source == "metaso_minimax" and not st.session_state.get(
-            "metaso_minimax_confirm_charge", False
-        ):
-            _remove_active_generation_task(task_id)
-            st.error(tr("Confirm Metaso MiniMax Charge Required"))
-            st.stop()
-
-        if params.video_source == "openai_image" and not material.is_openai_image_enabled(
-            config.snapshot_config_with_pending(config.app)
-        ):
-            _remove_active_generation_task(task_id)
-            st.error(tr("Please Configure the OpenAI Image Source"))
             st.stop()
 
         loomloom_video_request = None
-        if params.video_source == "loomloom":
-            current_batch, current_signature = _current_loomloom_video_quote_context(
-                params
-            )
-            quoted_batch = st.session_state.get("loomloom_video_batch")
-            quote_result = st.session_state.get("loomloom_video_quote")
-            quote_is_current = bool(
-                current_batch is not None
-                and isinstance(quoted_batch, loomloom.LoomLoomVideoBatch)
-                and quote_result is not None
-                and st.session_state.get("loomloom_video_input_signature")
-                == current_signature
-            )
-            if not quote_is_current:
-                _remove_active_generation_task(task_id)
-                st.error(tr("AI Video Quote Required"))
-                st.stop()
-            if not st.session_state.get("loomloom_video_confirm_charge", False):
-                _remove_active_generation_task(task_id)
-                st.error(tr("Confirm AI Video Charge Required"))
-                st.stop()
-            try:
-                video_backend = _create_loomloom_video_backend()
-                loomloom_video_request = loomloom.LoomLoomConfirmedVideoRequest(
-                    settings=video_backend.settings,
-                    batch=current_batch,
-                    listing_version_id=quote_result.listing_version_id,
-                    client_request_id=st.session_state[
-                        "loomloom_video_client_request_id"
-                    ],
-                )
-                loomloom_video_request.validate()
-            except (loomloom.LoomLoomError, ValueError) as exc:
-                _remove_active_generation_task(task_id)
-                st.error(str(exc))
-                st.stop()
 
         if (
             params.bgm_type == "sonilo"
@@ -7232,45 +8787,17 @@ def _render_application():
         horizontal=True,
         key="creation_workflow_mode",
     )
-    if creation_mode == "storyboard":
-        from webui.storyboard_panel import render_storyboard_panel
-        render_storyboard_panel()
-        _render_current_generation_task()
-        _save_runtime_config()
-        return
     if creation_mode == "image_video":
         from webui.image_video_panel import render_image_video_panel
         render_image_video_panel()
         _save_runtime_config()
         return
 
-    with st.container(key="main_settings_grid"):
-        panel = st.columns(4)
-    left_panel = panel[0]
-    middle_panel = panel[1]
-    audio_panel = panel[2]
-    right_panel = panel[3]
-
     params = VideoParams(video_subject="")
     params.match_materials_to_script = bool(
         st.session_state.get("match_materials_to_script", False)
     )
-    _render_script_settings(left_panel, params)
-
-    uploaded_files = _render_video_settings(middle_panel, params)
-    uploaded_audio_file, uploaded_bgm_file, voice_mode = _render_audio_settings(
-        audio_panel, params
-    )
-
-    _render_subtitle_settings(right_panel, params)
-
-    generation_submitted = _render_generation_controls(
-        params,
-        uploaded_files,
-        uploaded_audio_file,
-        uploaded_bgm_file,
-        voice_mode,
-    )
+    generation_submitted = _render_complete_video_workspace(params)
 
     # 生成分支在启动后台线程前已经请求过保存。普通控件交互继续请求非阻塞保存；
     # 如果后台任务正在使用配置，配置层会在任务结束时自动应用并落盘最新值。

@@ -89,7 +89,11 @@ class VideoParams(BaseModel):
     video_script: str = ""  # Script used to generate the video
     video_terms: Optional[str | list] = None  # Keywords used to generate the video
     video_aspect: Optional[VideoAspect] = VideoAspect.portrait.value
+    material_aspect: Optional[VideoAspect] = None
     video_fit_mode: VideoFitMode = VideoFitMode.cover
+    visual_background_mode: Literal["black", "blur"] = "black"
+    visual_position: Literal["center", "top", "bottom"] = "center"
+    image_motion_mode: Literal["zoom_in", "none"] = "zoom_in"
     video_concat_mode: Optional[VideoConcatMode] = VideoConcatMode.random.value
     video_transition_mode: Optional[VideoTransitionMode] = None
     video_clip_duration: int = Field(default=5, ge=1)
@@ -105,6 +109,7 @@ class VideoParams(BaseModel):
     custom_audio_file: Optional[str] = (
         None  # Custom audio file path, will ignore TTS and can still use Whisper subtitles
     )
+    audio_timing_recognition_enabled: bool = False
     video_language: Optional[str] = ""  # auto detect
 
     voice_name: Optional[str] = ""
@@ -119,6 +124,7 @@ class VideoParams(BaseModel):
     sonilo_bgm_prompt: str = Field(default="", max_length=2000)
 
     subtitle_enabled: Optional[bool] = True
+    short_voiceover_subtitles: bool = False
     subtitle_position: Optional[str] = config.ui.get(
         "subtitle_position", "bottom"
     )  # top, bottom, center, custom

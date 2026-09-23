@@ -629,6 +629,8 @@ def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
             subtitle_path, utils.font_dir(params.font_name),
             params.font_size, params.stroke_width,
         )
+    elif getattr(params, "short_voiceover_subtitles", False):
+        subtitle.reflow_srt_with_short_voiceover_subtitles(subtitle_path)
 
     subtitle_lines = subtitle.file_to_subtitles(subtitle_path)
     if not subtitle_lines:
@@ -652,7 +654,9 @@ def get_video_materials(
     if params.video_source == "local":
         logger.info("\n\n## preprocess local materials")
         materials = video.preprocess_video(
-            materials=params.video_materials, clip_duration=params.video_clip_duration
+            materials=params.video_materials,
+            clip_duration=params.video_clip_duration,
+            image_motion_mode=params.image_motion_mode,
         )
         if not materials:
             _mark_task_failed(
@@ -725,6 +729,17 @@ def get_video_materials(
             return None
     else:
         logger.info(f"\n\n## downloading videos from {params.video_source}")
+        uploaded_material_urls = []
+        if getattr(params, "video_materials", None):
+            logger.info("\n\n## preprocess uploaded materials before remote search")
+            uploaded_materials = video.preprocess_video(
+                materials=params.video_materials,
+                clip_duration=params.video_clip_duration,
+                image_motion_mode=params.image_motion_mode,
+            )
+            uploaded_material_urls = [
+                material_info.url for material_info in uploaded_materials
+            ]
         # 顺序匹配模式只在用户显式开启时生效。这里强制素材下载按关键词顺序
         # 轮询，避免某个早期关键词下载太多素材，把后续脚本主题挤出最终时间线。
         try:
@@ -732,7 +747,8 @@ def get_video_materials(
                 task_id=task_id,
                 search_terms=video_terms,
                 source=params.video_source,
-                video_aspect=params.video_aspect,
+                video_aspect=getattr(params, "material_aspect", None)
+                or params.video_aspect,
                 video_concat_mode=(
                     VideoConcatMode.sequential
                     if params.match_materials_to_script
@@ -741,6 +757,7 @@ def get_video_materials(
                 audio_duration=audio_duration * params.video_count,
                 max_clip_duration=params.video_clip_duration,
                 match_script_order=params.match_materials_to_script,
+                image_motion_mode=params.image_motion_mode,
             )
         except volcengine_seedance.VolcEngineSeedanceError as exc:
             # 未确认状态和已生成但下载失败都对应一个可在方舟控制台恢复的远端
@@ -809,7 +826,7 @@ def get_video_materials(
                 f"failed to download video materials from {params.video_source}",
             )
             return None
-        return downloaded_videos
+        return uploaded_material_urls + downloaded_videos
 
 
 def _record_loomloom_run_reference(
@@ -901,6 +918,8 @@ def generate_final_videos(
                 audio_file=audio_file,
                 video_aspect=params.video_aspect,
                 video_fit_mode=params.video_fit_mode,
+                visual_background_mode=params.visual_background_mode,
+                visual_position=params.visual_position,
                 video_concat_mode=video_concat_mode,
                 video_transition_mode=video_transition_mode,
                 max_clip_duration=params.video_clip_duration,

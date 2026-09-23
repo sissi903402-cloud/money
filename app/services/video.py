@@ -24,7 +24,7 @@ from moviepy import (
     afx,
 )
 from moviepy.video.tools.subtitles import SubtitlesClip
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from app.config import config
 from app.models import const
@@ -543,6 +543,8 @@ def _fit_clip_to_canvas(
     target_width: int,
     target_height: int,
     fit_mode: VideoFitMode | str = VideoFitMode.cover,
+    background_mode: str = "black",
+    position: str = "center",
 ):
     """Resize a clip to an exact canvas using cover/crop or contain/letterbox."""
     source_width, source_height = (int(value) for value in clip.size)
@@ -582,17 +584,45 @@ def _fit_clip_to_canvas(
             height=target_height,
         )
 
-    # contain preserves the legacy behavior: show the complete source frame,
-    # centered over a black canvas when the aspect ratios differ.
+    # contain preserves the full source frame. The background and vertical
+    # position are user-facing visual choices in the complete-video workflow.
     scale_factor = min(width_scale, height_scale)
     resized_width = max(1, min(target_width, int(source_width * scale_factor)))
     resized_height = max(1, min(target_height, int(source_height * scale_factor)))
-    background = ColorClip(
-        size=(target_width, target_height), color=(0, 0, 0)
-    ).with_duration(clip.duration)
+    if background_mode == "blur":
+        background_scale = max(width_scale, height_scale)
+        background_width = max(target_width, math.ceil(source_width * background_scale))
+        background_height = max(
+            target_height, math.ceil(source_height * background_scale)
+        )
+        background = clip.resized(new_size=(background_width, background_height))
+        background_crop_x = max(0, (background_width - target_width) // 2)
+        background_crop_y = max(0, (background_height - target_height) // 2)
+        background = background.cropped(
+            x1=background_crop_x,
+            y1=background_crop_y,
+            width=target_width,
+            height=target_height,
+        ).image_transform(
+            lambda frame: np.array(
+                Image.fromarray(frame.astype("uint8")).filter(
+                    ImageFilter.GaussianBlur(radius=24)
+                )
+            )
+        )
+    else:
+        background = ColorClip(
+            size=(target_width, target_height), color=(0, 0, 0)
+        ).with_duration(clip.duration)
+    vertical_positions = {
+        "top": ("center", "top"),
+        "bottom": ("center", "bottom"),
+        "center": "center",
+    }
+    clip_position = vertical_positions.get(position, "center")
     resized_clip = clip.resized(
         new_size=(resized_width, resized_height)
-    ).with_position("center")
+    ).with_position(clip_position)
     return CompositeVideoClip(
         [background, resized_clip], size=(target_width, target_height)
     ).with_duration(clip.duration)
@@ -609,6 +639,8 @@ def combine_videos(
     threads: int = 2,
     clip_speed: float = 1.0,
     video_fit_mode: VideoFitMode = VideoFitMode.cover,
+    visual_background_mode: str = "black",
+    visual_position: str = "center",
 ) -> str:
     audio_clip = AudioFileClip(audio_file)
     try:
@@ -723,6 +755,8 @@ def combine_videos(
                     target_width=video_width,
                     target_height=video_height,
                     fit_mode=fit_mode,
+                    background_mode=visual_background_mode,
+                    position=visual_position,
                 )
 
             shuffle_side = random.choice(["left", "right", "top", "bottom"])
@@ -1359,7 +1393,11 @@ def generate_video(
         return bgm_mix_succeeded
 
 
-def render_image_zoom_video(image_path: str, clip_duration: int = 5) -> str:
+def render_image_zoom_video(
+    image_path: str,
+    clip_duration: int = 5,
+    image_motion_mode: str = "zoom_in",
+) -> str:
     """
     将单张本地图片渲染为带缓慢放大效果的 mp4 片段，返回输出文件路径。
 
@@ -1375,9 +1413,12 @@ def render_image_zoom_video(image_path: str, clip_duration: int = 5) -> str:
         # The zoom effect starts from the original size and gradually scales up to 120%.
         # t represents the current time, and clip.duration is the total duration of the clip.
         # Note: 1 represents 100% size, so 1.2 represents 120%.
-        zoom_clip = clip.resized(
-            lambda t: 1 + (clip_duration * 0.03) * (t / clip.duration)
-        )
+        if image_motion_mode == "none":
+            zoom_clip = clip
+        else:
+            zoom_clip = clip.resized(
+                lambda t: 1 + (clip_duration * 0.03) * (t / clip.duration)
+            )
 
         # Optionally, create a composite video clip containing the zoomed clip.
         # This is useful if you want to add other elements to the video.
@@ -1393,7 +1434,11 @@ def render_image_zoom_video(image_path: str, clip_duration: int = 5) -> str:
         close_clip(clip)
 
 
-def preprocess_video(materials: List[MaterialInfo], clip_duration=4):
+def preprocess_video(
+    materials: List[MaterialInfo],
+    clip_duration=4,
+    image_motion_mode: str = "zoom_in",
+):
     # WebUI 在某些二次生成场景下可能传入空素材列表，这里直接返回空结果，避免抛出 NoneType 异常。
     if not materials:
         return []
@@ -1459,7 +1504,9 @@ def preprocess_video(materials: List[MaterialInfo], clip_duration=4):
                 # 用于导出的图片片段。
                 close_clip(clip)
                 video_file = render_image_zoom_video(
-                    material_source_path, clip_duration
+                    material_source_path,
+                    clip_duration,
+                    image_motion_mode=image_motion_mode,
                 )
                 material.url = video_file
                 logger.success(f"image processed: {video_file}")

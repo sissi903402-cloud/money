@@ -42,7 +42,11 @@ def start():
 
 
 def row_ids(app):
-    return [widget.key.removeprefix("image_video_prompt_") for widget in app.text_area]
+    return [
+        widget.key.removeprefix("image_video_prompt_")
+        for widget in app.text_area
+        if widget.key.startswith("image_video_prompt_")
+    ]
 
 
 def upload_bytes(color="white"):
@@ -76,12 +80,35 @@ def test_rows_keep_images_prompts_and_uuid_through_add_move_delete(panel_env):
     fill_row(app, second, "第二张")
     app.button(key=f"image_video_up_{second}").click().run()
     assert row_ids(app) == [second, first]
-    assert [item.value for item in app.text_area] == ["第二张", "第一张"]
+    assert [
+        item.value
+        for item in app.text_area
+        if item.key.startswith("image_video_prompt_")
+    ] == ["第二张", "第一张"]
     assert app.file_uploader(key=f"image_video_upload_{first}").value.getvalue() == upload_bytes()
     app.button(key=f"image_video_delete_{second}").click().run()
     assert row_ids(app) == [first]
-    assert app.text_area[0].value == "第一张"
-    assert all(key.startswith("image_video_") for key in app.session_state.filtered_state)
+    assert app.text_area(key=f"image_video_prompt_{first}").value == "第一张"
+    assert all(
+        key.startswith(("image_video_", "ai_video_"))
+        for key in app.session_state.filtered_state
+    )
+    assert not app.exception
+
+
+def test_bulk_prompt_lines_create_ordered_segment_rows(panel_env):
+    """Bulk prompts should create one editable segment row per non-empty line."""
+    app = start()
+
+    app.text_area(key="ai_video_bulk_prompts").set_value(
+        "镜头一\n\n镜头二\n镜头三"
+    ).run()
+
+    ids = row_ids(app)
+    assert len(ids) == 3
+    assert app.text_area(key=f"image_video_prompt_{ids[0]}").value == "镜头一"
+    assert app.text_area(key=f"image_video_prompt_{ids[1]}").value == "镜头二"
+    assert app.text_area(key=f"image_video_prompt_{ids[2]}").value == "镜头三"
     assert not app.exception
 
 

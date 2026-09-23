@@ -1,6 +1,7 @@
 import sys
 import tempfile
 import unittest
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,6 +13,62 @@ from app.services import subtitle
 
 
 class TestSubtitleService(unittest.TestCase):
+    def test_format_short_voiceover_subtitles_preserves_paragraphs(self):
+        """口播字幕模板应保留段落，并把中文长句拆成短行。"""
+        result = subtitle.format_short_voiceover_subtitles(
+            "这是一个非常重要的产品介绍，需要让观众一眼看懂！\n\n"
+            "背景音乐可以选择关闭，也可以选择轻柔一点。"
+        )
+        lines = result.splitlines()
+
+        self.assertEqual(lines[0], "这是一个非常重要的")
+        self.assertEqual(lines[1], "产品介绍")
+        self.assertIn("", lines)
+        self.assertNotIn("！", result)
+        self.assertNotIn("。", result)
+        self.assertTrue(all(not line.startswith("的") for line in lines if line))
+        self.assertTrue(
+            all(
+                len(re.findall(r"[\u4e00-\u9fff]", line)) <= 9
+                for line in lines
+                if line
+            )
+        )
+
+    def test_format_short_voiceover_subtitles_replaces_mixed_punctuation(self):
+        """逗号、问号、省略号等标点都按句号处理，最终展示行不带句号。"""
+        result = subtitle.format_short_voiceover_subtitles(
+            "今天想拍什么？先上传图片，然后选择音色；最后导出视频"
+        )
+
+        self.assertEqual(
+            result.splitlines(),
+            ["今天想拍什么", "先上传图片", "然后选择音色", "最后导出视频"],
+        )
+
+    def test_reflow_srt_with_short_voiceover_subtitles_splits_long_blocks(self):
+        """导出链路应保留时间轴范围，同时把长字幕块拆成短句显示。"""
+        original_srt = (
+            "1\n"
+            "00:00:00,000 --> 00:00:04,000\n"
+            "这是一个非常重要的产品介绍\n\n"
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            subtitle_file = Path(tmp_dir) / "subtitle.srt"
+            subtitle_file.write_text(original_srt, encoding="utf-8")
+
+            subtitle.reflow_srt_with_short_voiceover_subtitles(str(subtitle_file))
+
+            items = subtitle.file_to_subtitles(str(subtitle_file))
+
+        self.assertEqual(
+            [item[2] for item in items],
+            ["这是一个非常重要的", "产品介绍"],
+        )
+        self.assertEqual(items[0][1], "00:00:00,000 --> 00:00:02,000")
+        self.assertEqual(items[1][1], "00:00:02,000 --> 00:00:04,000")
+
     def test_file_to_subtitles_returns_empty_for_missing_input(self):
         """空路径和不存在的文件都应安全返回空列表。"""
         self.assertEqual(subtitle.file_to_subtitles(""), [])
