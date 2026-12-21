@@ -141,6 +141,19 @@ class TestSubtitleBackgroundSettings(unittest.TestCase):
             )
         )
 
+    def test_compatibility_renderer_falls_back_for_unsupported_chinese_font(self):
+        fonts_dir = (
+            Path(__file__).parent.parent.parent / "resource" / "fonts"
+        )
+
+        resolved = video.resolve_compatible_subtitle_font(
+            str(fonts_dir / "BeVietnamPro-Bold.ttf"),
+            "战斗打响",
+        )
+
+        self.assertEqual(Path(resolved).name, "MicrosoftYaHeiBold.ttc")
+        self.assertTrue(video.subtitle_font_supports_text(resolved, "战斗打响"))
+
     def test_wrap_text_keeps_closing_punctuation_with_text(self):
         """
         中文长句按字符换行时，句号等闭合标点不能独占一行，否则字幕背景

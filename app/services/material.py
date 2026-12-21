@@ -1951,6 +1951,7 @@ def _download_pexels_images_as_videos(
     max_clip_duration: int,
     material_directory: str,
     image_motion_mode: str = "zoom_in",
+    image_zoom_strength: str = "noticeable",
 ) -> List[str]:
     video_paths: List[str] = []
     material_sources: list[dict[str, Any]] = []
@@ -1976,6 +1977,7 @@ def _download_pexels_images_as_videos(
                     image_path,
                     clip_duration=max_clip_duration,
                     image_motion_mode=image_motion_mode,
+                    image_zoom_strength=image_zoom_strength,
                 )
             except Exception as exc:
                 logger.warning(
@@ -2012,6 +2014,7 @@ def download_videos(
     max_clip_duration: int = 5,
     match_script_order: bool = False,
     image_motion_mode: str = "zoom_in",
+    image_zoom_strength: str = "noticeable",
 ) -> List[str]:
     provider = "pexels"
     remote_search_videos = search_videos_pexels
@@ -2061,6 +2064,7 @@ def download_videos(
             max_clip_duration=max_clip_duration,
             material_directory=material_directory,
             image_motion_mode=image_motion_mode,
+            image_zoom_strength=image_zoom_strength,
         )
 
     if source == "wavespeed":

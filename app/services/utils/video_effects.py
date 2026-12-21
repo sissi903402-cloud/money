@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 from moviepy import Clip, ColorClip, CompositeVideoClip, vfx
 from PIL import Image
@@ -116,16 +118,19 @@ def _zoom_frame(frame: np.ndarray, scale_factor: float) -> np.ndarray:
     return np.asarray(transformed)
 
 
-def zoomin_transition(clip: Clip, t: float) -> Clip:
-    """在整个片段内从原始画面平滑放大到 1.2 倍。"""
+def zoomin_transition(clip: Clip, t: float, *, max_scale: float = _ZOOM_MAX_SCALE) -> Clip:
+    """在整个片段内平滑放大到指定比例。"""
     # t 暂时保留，用于与其它转场函数保持统一调用签名；缩放需要覆盖完整片段，
     # 否则短暂缩放结束后画面会突然静止，不适合静态或低运动量素材。
     _ = t
+    if not math.isfinite(max_scale) or max_scale < 1:
+        raise ValueError("max_scale must be finite and at least 1")
     duration = max(clip.duration, 0.001)
 
     def scale_effect(get_frame, current_time: float):
         progress = min(max(current_time / duration, 0), 1)
-        scale_factor = 1 + (_ZOOM_MAX_SCALE - 1) * progress
+        smooth_progress = progress * progress * (3 - 2 * progress)
+        scale_factor = 1 + (max_scale - 1) * smooth_progress
         return _zoom_frame(get_frame(current_time), scale_factor)
 
     return clip.transform(scale_effect)

@@ -13,7 +13,7 @@ import threading
 import time
 import unicodedata
 from datetime import datetime
-from typing import Union
+from typing import Mapping, Union
 from urllib.parse import urlparse
 from xml.sax.saxutils import escape, unescape
 
@@ -598,6 +598,52 @@ def ensure_legacy_submaker_fields(sub_maker: SubMaker) -> SubMaker:
         sub_maker.subs = []
     if not hasattr(sub_maker, "offset"):
         sub_maker.offset = []
+    return sub_maker
+
+
+def serialize_sub_maker(sub_maker: SubMaker | None) -> dict:
+    """Convert subtitle timing data into a JSON-safe resume payload."""
+    if sub_maker is None:
+        return {"subs": [], "offset": []}
+    # Some providers (and a few API callers) return an opaque timing object.
+    # Persist an empty timeline in that case instead of making checkpointing turn
+    # an otherwise successful narration stage into a task failure.
+    if not hasattr(sub_maker, "subs") and not hasattr(sub_maker, "cues"):
+        return {"subs": [], "offset": []}
+    sub_maker = ensure_legacy_submaker_fields(sub_maker)
+    subs = [str(item) for item in getattr(sub_maker, "subs", [])]
+    offsets = [list(map(int, item)) for item in getattr(sub_maker, "offset", [])]
+    if not subs and getattr(sub_maker, "cues", None):
+        for cue in sub_maker.cues:
+            subs.append(str(cue.content))
+            offsets.append(
+                [
+                    int(cue.start.total_seconds() * 10_000_000),
+                    int(cue.end.total_seconds() * 10_000_000),
+                ]
+            )
+    return {"subs": subs, "offset": offsets}
+
+
+def restore_sub_maker(payload: Mapping[str, object] | None) -> SubMaker:
+    """Rebuild the legacy subtitle timeline needed by resumed subtitle work."""
+    sub_maker = ensure_legacy_submaker_fields(SubMaker())
+    values = payload if isinstance(payload, Mapping) else {}
+    subs = values.get("subs", [])
+    offsets = values.get("offset", [])
+    if not isinstance(subs, list) or not isinstance(offsets, list):
+        raise ValueError("invalid subtitle timing payload")
+    if len(subs) != len(offsets):
+        raise ValueError("subtitle timing text and offsets must have equal length")
+    sub_maker.subs = [str(item) for item in subs]
+    sub_maker.offset = []
+    for item in offsets:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise ValueError("invalid subtitle timing offset")
+        start, end = int(item[0]), int(item[1])
+        if start < 0 or end <= start:
+            raise ValueError("invalid subtitle timing range")
+        sub_maker.offset.append((start, end))
     return sub_maker
 
 
@@ -1824,7 +1870,42 @@ def fish_audio_tts(
     if reference_id:
         payload["reference_id"] = reference_id
 
-    for i in range(3):
+    try:
+        request_timeout = max(
+            30.0,
+            min(
+                600.0,
+                float(config.fish_audio.get("request_timeout_seconds", 180) or 180),
+            ),
+        )
+    except (TypeError, ValueError):
+        request_timeout = 180.0
+    try:
+        max_retries = max(
+            1,
+            min(8, int(config.fish_audio.get("max_retries", 5) or 5)),
+        )
+    except (TypeError, ValueError):
+        max_retries = 5
+    try:
+        retry_backoff = max(
+            0.0,
+            min(
+                60.0,
+                float(config.fish_audio.get("retry_backoff_seconds", 3) or 0),
+            ),
+        )
+    except (TypeError, ValueError):
+        retry_backoff = 3.0
+
+    def wait_before_retry(attempt: int) -> None:
+        if attempt + 1 >= max_retries or retry_backoff <= 0:
+            return
+        delay = min(60.0, retry_backoff * (2**attempt))
+        logger.warning(f"Fish Audio temporary failure; retrying in {delay:g}s")
+        time.sleep(delay)
+
+    for i in range(max_retries):
         try:
             logger.info(
                 f"start fish audio tts, model: {model_name}, "
@@ -1832,7 +1913,12 @@ def fish_audio_tts(
             )
             ensure_file_path_exists(voice_file)
 
-            response = requests.post(url, json=payload, headers=headers, timeout=60)
+            response = requests.post(
+                url,
+                json=payload,
+                headers=headers,
+                timeout=(15.0, request_timeout),
+            )
             if response.status_code == 401:
                 logger.error(
                     "Fish Audio TTS failed: Invalid API key (401). "
@@ -1850,12 +1936,16 @@ def fish_audio_tts(
                 logger.warning(
                     "Fish Audio TTS rate limited (429), retrying..."
                 )
+                wait_before_retry(i)
                 continue
             if response.status_code != 200:
                 logger.error(
                     f"fish audio tts failed with status "
                     f"{response.status_code}: {response.text[:200]}"
                 )
+                if response.status_code in {400, 403, 404, 422}:
+                    return None
+                wait_before_retry(i)
                 continue
 
             # Validate response contains audio data
@@ -1863,6 +1953,7 @@ def fish_audio_tts(
                 logger.error(
                     "Fish Audio TTS returned empty or invalid audio data"
                 )
+                wait_before_retry(i)
                 continue
 
             with open(voice_file, "wb") as f:
@@ -1881,7 +1972,12 @@ def fish_audio_tts(
                 text=text,
                 audio_duration_seconds=audio_duration,
             )
+        except requests.RequestException as e:
+            logger.error(f"fish audio tts failed: {str(e)}")
+            wait_before_retry(i)
         except Exception as e:
+            # Local audio decoding/validation errors are retried immediately;
+            # network backoff would only make a bad payload slower to reject.
             logger.error(f"fish audio tts failed: {str(e)}")
 
     return None

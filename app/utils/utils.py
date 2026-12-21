@@ -91,7 +91,9 @@ def root_dir():
 
 
 def storage_dir(sub_dir: str = "", create: bool = False):
-    d = os.path.join(root_dir(), "storage")
+    from app.services import storage_roots
+
+    d = str(storage_roots.current_root())
     if sub_dir:
         d = os.path.join(d, sub_dir)
     if create and not os.path.exists(d):
@@ -108,12 +110,13 @@ def resource_dir(sub_dir: str = ""):
 
 
 def task_dir(sub_dir: str = ""):
-    d = os.path.join(storage_dir(), "tasks")
+    from app.services import storage_roots
+
     if sub_dir:
-        d = os.path.join(d, sub_dir)
-    if not os.path.exists(d):
-        os.makedirs(d)
-    return d
+        return str(storage_roots.resolve_task_dir(sub_dir, create=True))
+    d = storage_roots.current_root() / "tasks"
+    d.mkdir(parents=True, exist_ok=True)
+    return str(d)
 
 
 def font_dir(sub_dir: str = ""):

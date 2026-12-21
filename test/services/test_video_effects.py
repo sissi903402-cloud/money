@@ -135,6 +135,21 @@ class TestZoomTransitions(unittest.TestCase):
         # 末帧来自中心裁剪并放大后的区域，应与原始画面存在明显差异。
         self.assertGreater(np.abs(last.astype(int) - original.astype(int)).max(), 2)
 
+    def test_zoomin_honors_selected_ten_percent_scale_with_smooth_midpoint(self):
+        clip = _gradient_clip()
+        zoomed = video_effects.zoomin_transition(clip, 1, max_scale=1.10)
+        self.addCleanup(zoomed.close)
+        self.addCleanup(clip.close)
+
+        original = clip.get_frame(0)
+        midpoint = zoomed.get_frame(clip.duration / 2)
+        final = zoomed.get_frame(clip.duration)
+        expected_midpoint = video_effects._zoom_frame(original, 1.05)
+        expected_final = video_effects._zoom_frame(original, 1.10)
+
+        np.testing.assert_allclose(midpoint, expected_midpoint, atol=2)
+        np.testing.assert_allclose(final, expected_final, atol=2)
+
     def test_zoomout_starts_zoomed_and_returns_to_source(self):
         clip = _gradient_clip()
         zoomed = video_effects.zoomout_transition(clip, 1)

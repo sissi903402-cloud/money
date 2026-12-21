@@ -3,7 +3,7 @@ from enum import Enum
 from typing import Any, List, Literal, Optional, Union
 
 import pydantic
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.config import config
 
@@ -70,6 +70,30 @@ class MaterialInfo:
     source_info: Optional[dict[str, Any]] = None
 
 
+class ScriptSegmentParams(BaseModel):
+    """One authoritative user-authored narration boundary."""
+
+    index: int = Field(ge=1)
+    title: str = Field(default="", max_length=500)
+    text: str = Field(min_length=1, max_length=20000)
+
+
+class MaterialMatchParams(BaseModel):
+    """An approved task-local segment-to-content-hash assignment."""
+
+    segment_index: int = Field(ge=1)
+    material_id: str = Field(min_length=1, max_length=128)
+    confidence: float = Field(ge=0, le=1)
+    reason: str = Field(default="", max_length=2000)
+    source: Literal[
+        "ai_primary",
+        "ai_secondary",
+        "automatic_fill",
+        "manual",
+        "filename_order",
+    ] = "filename_order"
+
+
 class VideoParams(BaseModel):
     """
     {
@@ -94,6 +118,10 @@ class VideoParams(BaseModel):
     visual_background_mode: Literal["black", "blur"] = "black"
     visual_position: Literal["center", "top", "bottom"] = "center"
     image_motion_mode: Literal["zoom_in", "none"] = "zoom_in"
+    image_zoom_strength: Literal["noticeable", "strong", "maximum"] = "noticeable"
+    # Legacy/API requests without an explicit selection retain the historical
+    # MoviePy path. The WebUI always writes the user's selected mode.
+    video_generation_mode: Literal["balanced", "compatibility"] = "compatibility"
     video_concat_mode: Optional[VideoConcatMode] = VideoConcatMode.random.value
     video_transition_mode: Optional[VideoTransitionMode] = None
     video_clip_duration: int = Field(default=5, ge=1)
@@ -101,15 +129,32 @@ class VideoParams(BaseModel):
     match_materials_to_script: bool = False
     video_count: int = Field(default=1, ge=1)
 
+    @field_validator("image_zoom_strength", mode="before")
+    @classmethod
+    def migrate_removed_natural_zoom(cls, value):
+        # Older saved tasks used `natural` for the removed 5% option. Resume
+        # them at the new minimum instead of making existing projects invalid.
+        return "noticeable" if value == "natural" else value
+
     video_source: Optional[str] = "pexels"
     video_materials: Optional[List[MaterialInfo]] = (
         None  # Materials used to generate the video
+    )
+    script_segments_version: int = Field(default=1, ge=1)
+    script_segments: List[ScriptSegmentParams] = Field(default_factory=list)
+    material_matches_version: int = Field(default=1, ge=1)
+    material_matches: List[MaterialMatchParams] = Field(default_factory=list)
+    material_match_strategy: Literal["filename_order", "local_vision"] = (
+        "filename_order"
     )
 
     custom_audio_file: Optional[str] = (
         None  # Custom audio file path, will ignore TTS and can still use Whisper subtitles
     )
     audio_timing_recognition_enabled: bool = False
+    # Precise audio-grounded timing is the safe default.  This escape hatch is
+    # intentionally explicit because estimated timing can drift mid-video.
+    allow_estimated_timeline: bool = False
     video_language: Optional[str] = ""  # auto detect
 
     voice_name: Optional[str] = ""

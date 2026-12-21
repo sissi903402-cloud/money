@@ -45,6 +45,24 @@ RUN_INTEGRATION_TESTS = os.environ.get("MPT_RUN_INTEGRATION_TESTS", "").lower() 
 }
                     
 class TestVoiceService(unittest.TestCase):
+    def test_sub_maker_timeline_round_trips_for_pipeline_resume(self):
+        original = vs.ensure_legacy_submaker_fields(vs.SubMaker())
+        original.subs = ["第一句", "第二句"]
+        original.offset = [(0, 12_000_000), (12_000_000, 30_000_000)]
+
+        payload = vs.serialize_sub_maker(original)
+        restored = vs.restore_sub_maker(payload)
+
+        self.assertEqual(
+            payload,
+            {
+                "subs": ["第一句", "第二句"],
+                "offset": [[0, 12_000_000], [12_000_000, 30_000_000]],
+            },
+        )
+        self.assertEqual(restored.subs, original.subs)
+        self.assertEqual(restored.offset, original.offset)
+
     def setUp(self):
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
@@ -1055,6 +1073,55 @@ class TestVoiceService(unittest.TestCase):
 
         self.assertIsNone(result)
         self.assertTrue(close_calls, "AudioFileClip.close() was never called")
+
+    def test_fish_audio_tts_recovers_from_transient_network_failures(self):
+        """Long narration should back off and survive several temporary network faults."""
+
+        class _OkResponse:
+            status_code = 200
+            content = b"x" * 200
+            text = ""
+
+        class _Clip:
+            duration = 12.5
+
+            def close(self):
+                pass
+
+        transient_failures = [
+            vs.requests.Timeout("slow generation"),
+            vs.requests.exceptions.SSLError("connection reset"),
+            vs.requests.exceptions.ConnectionError("temporary disconnect"),
+            _OkResponse(),
+        ]
+        fish_settings = {
+            "api_key": "test-key",
+            "model": "s2.1-pro-free",
+            "request_timeout_seconds": 180,
+            "max_retries": 5,
+            "retry_backoff_seconds": 2,
+        }
+        with tempfile.TemporaryDirectory() as tmp_dir, patch.object(
+            vs.config, "fish_audio", fish_settings
+        ), patch.object(
+            vs.requests, "post", side_effect=transient_failures
+        ) as post, patch.object(
+            vs, "AudioFileClip", return_value=_Clip()
+        ), patch.object(
+            vs.time, "sleep"
+        ) as sleep:
+            voice_file = str(Path(tmp_dir) / "fish.mp3")
+            result = vs.fish_audio_tts("长篇口播文案", voice_file)
+
+            self.assertIsNotNone(result)
+            self.assertEqual(Path(voice_file).read_bytes(), b"x" * 200)
+
+        self.assertEqual(post.call_count, 4)
+        self.assertEqual(
+            [call.kwargs["timeout"] for call in post.call_args_list],
+            [(15.0, 180.0)] * 4,
+        )
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [2.0, 4.0, 8.0])
 
     def test_generate_subtitle_keeps_edge_provider_for_gemini_legacy_submaker(self):
         """

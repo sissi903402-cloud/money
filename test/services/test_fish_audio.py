@@ -142,18 +142,20 @@ class TestFishAudioTTSRequest(unittest.TestCase):
 
     def _call_with_capture(self, voice_rate=1.0, voice_volume=1.0,
                            reference_id=None, model="s2.1-pro-free",
-                           response=None):
+                           response=None, proxy=None):
         """Helper: call fish_audio_tts and capture the outgoing request."""
         captured = {}
 
-        def _fake_post(url, json=None, headers=None, timeout=None):
+        def _fake_post(url, json=None, headers=None, timeout=None, proxies=None):
             captured["url"] = url
             captured["json"] = json
             captured["headers"] = headers
+            captured["proxies"] = proxies
             return response or _FakeResponse()
 
         with tempfile.TemporaryDirectory() as tmp_dir, \
              patch.object(vs.config, "fish_audio", {"api_key": "test-key", "model": model}), \
+             patch.object(vs.config, "proxy", proxy or {}), \
              patch.object(vs.requests, "post", side_effect=_fake_post), \
              patch.object(vs, "AudioFileClip", return_value=_FakeClip()):
             voice_file = str(Path(tmp_dir) / "fish.mp3")
@@ -212,6 +214,14 @@ class TestFishAudioTTSRequest(unittest.TestCase):
     def test_auth_header(self):
         _, captured = self._call_with_capture()
         self.assertEqual(captured["headers"]["Authorization"], "Bearer test-key")
+
+    def test_project_proxy_is_not_forced_for_fish_audio(self):
+        proxy = {
+            "http": "http://127.0.0.1:7897",
+            "https": "http://127.0.0.1:7897",
+        }
+        _, captured = self._call_with_capture(proxy=proxy)
+        self.assertIsNone(captured["proxies"])
 
     def test_success_returns_submaker(self):
         result, _ = self._call_with_capture()

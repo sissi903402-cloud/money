@@ -65,6 +65,34 @@ class TestConfigPersistence:
         assert app_config["shengsuanyun_api_key"] == ""
         assert example_config["whisper"]["device"] == "cpu"
 
+    def test_example_config_enables_smart_fish_alignment(self):
+        example = self._load_example_config()["subtitle_alignment"]
+
+        assert example == {
+            "mode": "smart",
+            "model_size": "small",
+            "device": "cuda",
+            "compute_type": "int8_float16",
+            "max_seconds_per_audio_minute": 10.0,
+            "min_alignment_coverage": 0.72,
+            "min_hybrid_coverage": 0.35,
+            "chunk_min_seconds": 20.0,
+            "chunk_target_max_seconds": 45.0,
+            "chunk_hard_max_seconds": 60.0,
+            "chunk_overlap_seconds": 1.0,
+            "model_ready_timeout_seconds": 120.0,
+            "queue_timeout_seconds": 600.0,
+        }
+
+    def test_example_config_documents_local_vision_defaults(self):
+        example = self._load_example_config()["local_vision"]
+
+        assert example["base_url"] == "http://127.0.0.1:11434"
+        assert example["model_name"] == "qwen3-vl:2b"
+        assert example["frame_count"] == 5
+        assert example["total_timeout_seconds"] == 600.0
+        assert example["max_concurrent_requests"] == 1
+
     def test_example_config_covers_llm_provider_registry(self):
         """Registry 中可配置的 Provider 字段必须能在示例文件中被发现。"""
         app_config = self._load_example_config()["app"]

@@ -21,6 +21,78 @@ class TestVideoAspect(unittest.TestCase):
 
 
 class TestVideoParams(unittest.TestCase):
+    def test_material_match_sources_round_trip_and_legacy_default(self):
+        sources = (
+            "ai_primary",
+            "ai_secondary",
+            "automatic_fill",
+            "manual",
+            "filename_order",
+        )
+        params = VideoParams.model_validate(
+            {
+                "video_subject": "来源测试",
+                "material_matches": [
+                    {
+                        "segment_index": index,
+                        "material_id": str(index) * 64,
+                        "confidence": 0.5,
+                        "reason": source,
+                        "source": source,
+                    }
+                    for index, source in enumerate(sources, start=1)
+                ],
+            }
+        )
+        restored = VideoParams.model_validate(params.model_dump(mode="json"))
+        legacy = VideoParams.model_validate(
+            {
+                "video_subject": "旧任务",
+                "material_matches": [
+                    {
+                        "segment_index": 1,
+                        "material_id": "a" * 64,
+                        "confidence": 0.5,
+                        "reason": "旧数据",
+                    }
+                ],
+            }
+        )
+
+        self.assertEqual(
+            [match.source for match in restored.material_matches],
+            list(sources),
+        )
+        self.assertEqual(legacy.material_matches[0].source, "filename_order")
+
+    def test_explicit_segments_and_matches_round_trip(self):
+        params = VideoParams.model_validate(
+            {
+                "video_subject": "钱学森",
+                "script_segments": [
+                    {"index": 1, "title": "归国", "text": "终于回家。"},
+                    {"index": 2, "title": "科研", "text": "投入科研。"},
+                ],
+                "material_matches": [
+                    {"segment_index": 1, "material_id": "a" * 64, "confidence": 0.9, "reason": "邮轮"},
+                    {"segment_index": 2, "material_id": "b" * 64, "confidence": 0.8, "reason": "实验室"},
+                ],
+                "material_match_strategy": "local_vision",
+            }
+        )
+        restored = VideoParams.model_validate(params.model_dump(mode="json"))
+
+        self.assertEqual(restored.script_segments[0].title, "归国")
+        self.assertEqual(restored.material_matches[1].segment_index, 2)
+        self.assertEqual(restored.material_match_strategy, "local_vision")
+
+    def test_legacy_params_have_empty_explicit_matching_fields(self):
+        params = VideoParams(video_subject="legacy")
+        self.assertEqual(params.script_segments, [])
+        self.assertEqual(params.material_matches, [])
+        self.assertEqual(params.material_match_strategy, "filename_order")
+        self.assertEqual(params.video_generation_mode, "compatibility")
+
     def test_video_fit_mode_defaults_to_cover_and_validates_values(self):
         self.assertEqual(
             VideoParams(video_subject="Coffee").video_fit_mode,
@@ -52,6 +124,28 @@ class TestVideoParams(unittest.TestCase):
             VideoParams(video_subject="Coffee", visual_position="left_corner")
         with self.assertRaises(ValidationError):
             VideoParams(video_subject="Coffee", image_motion_mode="spin")
+
+    def test_image_zoom_strength_defaults_to_noticeable_and_validates_presets(self):
+        self.assertEqual(
+            VideoParams(video_subject="Coffee").image_zoom_strength,
+            "noticeable",
+        )
+        for value in ("noticeable", "strong", "maximum"):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    VideoParams(
+                        video_subject="Coffee", image_zoom_strength=value
+                    ).image_zoom_strength,
+                    value,
+                )
+        self.assertEqual(
+            VideoParams(
+                video_subject="Coffee", image_zoom_strength="natural"
+            ).image_zoom_strength,
+            "noticeable",
+        )
+        with self.assertRaises(ValidationError):
+            VideoParams(video_subject="Coffee", image_zoom_strength="extreme")
 
     def test_rejects_non_positive_generation_counts(self):
         for field_name in ("video_clip_duration", "video_count"):

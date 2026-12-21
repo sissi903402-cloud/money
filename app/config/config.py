@@ -544,6 +544,8 @@ def save_config():
         config_to_save["elevenlabs"] = dict(elevenlabs)
         config_to_save["chatterbox"] = dict(chatterbox)
         config_to_save["fish_audio"] = dict(fish_audio)
+        config_to_save["subtitle_alignment"] = dict(subtitle_alignment)
+        config_to_save["local_vision"] = dict(local_vision)
         config_to_save["ui"] = dict(ui)
         config_to_save = _preserve_existing_app_credentials(config_to_save)
         serialized_config = toml.dumps(config_to_save)
@@ -593,6 +595,9 @@ def save_config():
 
 _cfg = load_config()
 app = _SynchronizedConfig(_cfg.get("app", {}))
+app.setdefault("data_root", "")
+app.setdefault("historical_data_roots", [])
+app.setdefault("auto_clean_completed_tasks", False)
 whisper = _cfg.get("whisper", {})
 proxy = _cfg.get("proxy", {})
 azure = _SynchronizedConfig(_cfg.get("azure", {}))
@@ -601,6 +606,8 @@ minimax_tts = _SynchronizedConfig(_cfg.get("minimax_tts", {}))
 elevenlabs = _SynchronizedConfig(_cfg.get("elevenlabs", {}))
 chatterbox = _SynchronizedConfig(_cfg.get("chatterbox", {}))
 fish_audio = _SynchronizedConfig(_cfg.get("fish_audio", {}))
+subtitle_alignment = _SynchronizedConfig(_cfg.get("subtitle_alignment", {}))
+local_vision = _SynchronizedConfig(_cfg.get("local_vision", {}))
 ui = _SynchronizedConfig(
     _cfg.get(
         "ui",

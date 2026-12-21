@@ -1,7 +1,10 @@
+import hashlib
+import json
 import re
 from dataclasses import dataclass
 
 from app.services import subtitle
+from app.services.segmented_script import ScriptSegment
 
 
 MATERIAL_MATCH_MODES = ("approx_45", "subtitle_line", "paragraph", "auto")
@@ -100,6 +103,70 @@ class MaterialSegment:
     title: str = ""
 
 
+@dataclass(frozen=True)
+class MaterialPoolStatus:
+    segment_count: int
+    material_count: int
+    selected_count: int
+    unused_count: int
+    missing_count: int
+    ready: bool
+
+
+def summarize_material_pool(
+    segment_count: int,
+    material_count: int,
+) -> MaterialPoolStatus:
+    segments = int(segment_count)
+    materials = int(material_count)
+    if not 1 <= segments <= 200:
+        raise ValueError("segment_count must be between 1 and 200")
+    if materials < 0:
+        raise ValueError("material_count cannot be negative")
+    return MaterialPoolStatus(
+        segment_count=segments,
+        material_count=materials,
+        selected_count=min(segments, materials),
+        unused_count=max(0, materials - segments),
+        missing_count=max(0, segments - materials),
+        ready=materials >= segments,
+    )
+
+
+def canonical_segment_signature(
+    segments: tuple[ScriptSegment, ...] | list[ScriptSegment],
+) -> str:
+    payload = [
+        {
+            "index": int(segment.index),
+            "title": str(segment.title).strip(),
+            "text": str(segment.text).strip(),
+        }
+        for segment in segments
+    ]
+    encoded = json.dumps(
+        payload,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def from_script_segments(
+    segments: tuple[ScriptSegment, ...] | list[ScriptSegment],
+) -> list[MaterialSegment]:
+    """Adapt authoritative user segments without re-splitting their text."""
+    return [
+        MaterialSegment(
+            index=segment.index,
+            text=segment.text,
+            summary=_summarize(segment.text),
+            title=segment.title,
+        )
+        for segment in segments
+    ]
+
+
 def count_chinese_chars(text: str) -> int:
     return len(_CHINESE_CHAR_RE.findall(text or ""))
 
@@ -110,6 +177,19 @@ def estimate_material_review_level(segment_count: int) -> str:
     if segment_count >= 9:
         return "medium"
     return "normal"
+
+
+def resolve_batch_shot_count(
+    *,
+    material_source: str,
+    uploaded_material_count: int,
+    requested_shot_count: int,
+) -> int:
+    del material_source, uploaded_material_count
+    count = int(requested_shot_count)
+    if not 1 <= count <= 200:
+        raise ValueError("requested_shot_count must be between 1 and 200")
+    return count
 
 
 def split_script_for_materials(

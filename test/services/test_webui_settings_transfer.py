@@ -6,6 +6,7 @@ import pytest
 
 from app.models.llm_provider import LLM_PROVIDER_REGISTRY, get_llm_provider
 from app.models.schema import VideoParams
+from app.services import generation_presets
 
 
 ROOT_DIR = Path(__file__).parent.parent.parent
@@ -78,6 +79,7 @@ def _load_settings_transfer_helpers():
     namespace = {
         "json": json,
         "VideoParams": VideoParams,
+        "generation_presets": generation_presets,
         "LLM_PROVIDER_REGISTRY": LLM_PROVIDER_REGISTRY,
         # _apply_key_backup 写配置并清理控件状态，两者都由测试替身记录，
         # 这样可以验证真实实现而不需要启动 Streamlit 会话。
@@ -166,7 +168,7 @@ def test_settings_preset_payload_drops_local_file_parameters():
     assert "video_materials" not in payload["params"]
     assert "custom_audio_file" not in payload["params"]
     assert "bgm_file" not in payload["params"]
-    assert payload["params"]["video_subject"] == "a cat"
+    assert "video_subject" not in payload["params"]
 
 
 def test_settings_preset_round_trip_preserves_generation_settings():
@@ -184,7 +186,7 @@ def test_settings_preset_round_trip_preserves_generation_settings():
         _encode(build_settings_preset_payload(params, "1"))
     )
 
-    assert restored["video_subject"] == "a cat"
+    assert "video_subject" not in restored
     assert restored["video_aspect"] == "9:16"
     assert restored["video_fit_mode"] == "contain"
     assert restored["font_size"] == 48
@@ -202,8 +204,25 @@ def test_settings_preset_accepts_file_without_video_subject():
 
     restored = parse_settings_preset(_encode(payload))
 
-    assert restored["video_subject"] == ""
+    assert "video_subject" not in restored
     assert restored["font_size"] == 72
+
+
+def test_settings_preset_projection_drops_task_content_and_credentials_recursively():
+    params = VideoParams(video_subject="topic", video_script="script").model_dump(
+        mode="json"
+    )
+    params["video_terms"] = ["term"]
+    params["material_matches"] = []
+    params["provider"] = {"api_key": "secret"}
+
+    projected = build_settings_preset_payload(params, "1")["params"]
+
+    assert "video_subject" not in projected
+    assert "video_script" not in projected
+    assert "video_terms" not in projected
+    assert "material_matches" not in projected
+    assert "provider" not in projected
 
 
 def test_settings_preset_rejects_foreign_or_outdated_files():

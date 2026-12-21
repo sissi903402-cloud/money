@@ -183,7 +183,7 @@ def test_complete_video_batch_count_is_visible_and_backed_by_task_loop():
     assert "批量生成说明" in source
     assert "本次会生成" in source
     assert "generate_button_label" in source
-    assert "for i in range(params.video_count)" in task_source
+    assert "for i in range(len(final_video_paths), params.video_count)" in task_source
     assert "final-{index}.mp4" in task_source
 
 
@@ -200,6 +200,34 @@ def test_complete_video_has_separate_batch_voiceover_queue_mode():
     assert "for item in ready_items:" in source
     assert "batch_params = params.model_copy" in source
     assert "batch_params.video_count = 1" in source
+
+
+def test_single_task_accepts_authoritative_segment_documents_and_local_matching():
+    source = WEBUI_MAIN.read_text(encoding="utf-8")
+
+    assert "complete_video_segment_document" in source
+    assert "识别我的分段" in source
+    assert "segmented_script.parse_segmented_text" in source
+    assert "segmented_script.read_segmented_document" in source
+    assert "分析并匹配画面" in source
+    assert "local_vision.check_local_vision" in source
+    assert "material_vision.analyze_material" in source
+    assert "material_matcher.match_material_pool" in source
+    assert "确认按文件名顺序" in source
+    assert "swap_local_material_matches_button" in source
+
+
+def test_batch_rows_keep_independent_segment_documents_matches_and_voices():
+    source = WEBUI_MAIN.read_text(encoding="utf-8")
+
+    assert "batch_task_{index}_segment_document" in source
+    assert "batch_task_{index}_explicit_segments" in source
+    assert "batch_task_{index}_material_matches" in source
+    assert "batch_task_{index}_material_match_signature" in source
+    assert "_batch_task_voice_key(index)" in source
+    assert "batch_params.script_segments" in source
+    assert "batch_params.material_matches" in source
+    assert "batch_params.audio_timing_recognition_enabled = True" in source
 
 
 def test_batch_voiceover_uses_task_cards_and_progress_queue():
@@ -232,7 +260,7 @@ def test_batch_voiceover_queue_dispatches_one_task_at_a_time():
 def test_batch_voiceover_uploaded_materials_are_persisted_before_queue_submit():
     source = WEBUI_MAIN.read_text(encoding="utf-8")
 
-    assert 'utils.storage_dir("local_videos", create=True)' in source
+    assert 'utils.task_dir(task_id), "uploaded-materials"' in source
     assert '_build_uploaded_file_path(' in source
     assert '"batch-material"' in source
     assert "file.getbuffer()" in source

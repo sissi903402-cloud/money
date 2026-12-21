@@ -13,6 +13,16 @@ listen_port = 8080
 
 [app]
 
+# Money data location. Empty keeps the project-local storage directory. A new
+# location applies only to newly created tasks; previous locations stay listed
+# so historical tasks remain visible.
+data_root = ""
+historical_data_roots = []
+
+# Delete uploaded materials and intermediate files only after a final video
+# has been validated successfully. Disabled by default.
+auto_clean_completed_tasks = false
+
 # Optional protection for API routes and generated files under /tasks.
 # Leave empty for local backward-compatible access. When configured, clients
 # must send the same value in the x-api-key request header. Keep real keys only
@@ -464,6 +474,35 @@ compute_type = "int8"
 # Leave empty to disable.
 # initial_prompt = ""
 
+[subtitle_alignment]
+# Fish Audio uses the confirmed script for subtitle text and Whisper only for
+# timing anchors. Readiness and cross-task queue waits use separate limits so
+# model loading or another batch task cannot consume the ASR inference budget.
+mode = "smart"
+model_size = "small"
+device = "cuda"
+compute_type = "int8_float16"
+max_seconds_per_audio_minute = 10.0
+min_alignment_coverage = 0.72
+min_hybrid_coverage = 0.35
+chunk_min_seconds = 20.0
+chunk_target_max_seconds = 45.0
+chunk_hard_max_seconds = 60.0
+chunk_overlap_seconds = 1.0
+model_ready_timeout_seconds = 120.0
+queue_timeout_seconds = 600.0
+
+[local_vision]
+# Local-only visual understanding through Ollama. No uploaded media is sent to
+# the configured text LLM providers.
+base_url = "http://127.0.0.1:11434"
+model_name = "qwen3-vl:2b"
+frame_count = 5
+request_timeout_seconds = 180.0
+total_timeout_seconds = 600.0
+keep_alive = "5m"
+max_concurrent_requests = 1
+
 # =============================================================================
 # Material Request Proxy / 素材请求代理
 # =============================================================================
@@ -531,6 +570,9 @@ voices = ["default-Female"]
 api_key = ""
 # Available models: "s2.1-pro-free", "s2.1-pro", "s2-pro"
 model = "s2.1-pro-free"
+request_timeout_seconds = 180
+max_retries = 5
+retry_backoff_seconds = 3
 
 # ── Voice selection ──────────────────────────────────────────────────────────
 # Built-in presets for clear female, male, and neutral default voices are

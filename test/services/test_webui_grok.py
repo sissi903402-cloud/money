@@ -1,59 +1,47 @@
-from pathlib import Path
-from unittest.mock import patch
+"""Exercise Grok via the standalone route exposed by the current WebUI."""
 
+from io import BytesIO
+from pathlib import Path
+from unittest.mock import Mock
+
+from PIL import Image
 from streamlit.testing.v1 import AppTest
 
 from app.config import config
+from app.services import image_video, image_video_task
 
 
-ROOT_DIR = Path(__file__).parent.parent.parent
-WEBUI_MAIN = ROOT_DIR / "webui" / "Main.py"
-
-
-def _widget_by_key(elements, key):
-    return next(
-        item
-        for item in elements
-        if str(getattr(item, "key", "")) == key
-        or str(getattr(item, "key", "")).startswith(f"{key}_")
+def test_grok_source_requires_confirmation_then_submits_without_secret_in_params(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(image_video, "tasks_root", lambda: tmp_path)
+    monkeypatch.setattr(
+        config, "app", dict(config.app, grok_video_api_key="grok-secret")
     )
-
-
-def test_grok_source_requires_confirmation_then_submits_without_secret_in_params():
-    test_config = dict(
-        config.app,
-        llm_provider="openai",
-        video_source="pexels",
-        grok_video_api_key="grok-secret",
-    )
-    with (
-        patch.object(config, "app", test_config),
-        patch.object(config, "try_save_config", return_value=True),
-        patch("app.services.webui_task.submit_generation") as submit_generation,
-    ):
-        app = AppTest.from_file(str(WEBUI_MAIN), default_timeout=60)
-        app.session_state["ui_language"] = "en"
-        app.run()
-
-        _widget_by_key(app.text_area, "video_subject").set_value("AI office").run()
-        _widget_by_key(app.text_area, "video_script").set_value(
-            "AI helps people work faster."
-        ).run()
-        _widget_by_key(app.text_area, "video_terms").set_value(
-            "office worker, AI assistant"
-        ).run()
-        app.session_state["video_source_select_en"] = "grok"
-        app.run()
-
-        _widget_by_key(app.button, "generate_video_button").click().run()
-        assert submit_generation.call_count == 0
-        assert any("确认" in str(item.value) for item in app.error)
-
-        _widget_by_key(app.checkbox, "grok_confirm_charge").check().run()
-        _widget_by_key(app.button, "generate_video_button").click().run()
-
-        assert submit_generation.call_count == 1
-        submitted_params = submit_generation.call_args.kwargs["params"]
-        assert submitted_params.video_source == "grok"
-        assert "grok-secret" not in submitted_params.model_dump_json()
-        assert [str(item.value) for item in app.exception] == []
+    monkeypatch.setattr(config, "try_save_config", lambda *a, **kw: True)
+    submit = Mock()
+    monkeypatch.setattr(image_video_task, "submit_batch", submit)
+    main = Path(__file__).resolve().parents[2] / "webui" / "Main.py"
+    app = AppTest.from_file(str(main), default_timeout=60)
+    app.session_state["creation_workflow_mode"] = "image_video"
+    app.run()
+    assert not app.exception
+    assert app.selectbox(key="image_video_provider").value == "grok_legacy"
+    row = app.session_state["image_video_rows"][0]
+    image = BytesIO()
+    Image.new("RGB", (16, 9), "white").save(image, format="PNG")
+    app.file_uploader(key=f"image_video_upload_{row}").set_value(
+        ("image.png", image.getvalue(), "image/png")
+    ).run()
+    app.text_area(key=f"image_video_prompt_{row}").set_value("AI office").run()
+    assert app.button(key="image_video_submit").disabled
+    app.checkbox(key="image_video_transfer_confirmed").check().run()
+    assert app.button(key="image_video_submit").disabled
+    submit.assert_not_called()
+    app.checkbox(key="image_video_charge_confirmed").check().run()
+    app.button(key="image_video_submit").click().run()
+    assert not app.exception
+    submit.assert_called_once()
+    batch = image_video.load_batch(submit.call_args.args[0])
+    assert batch.items[0].prompt == "AI office"
+    assert "grok-secret" not in batch.model_dump_json()

@@ -37,6 +37,8 @@ from app.models.llm_provider import (
 )
 from app.models.schema import (
     MaterialInfo,
+    MaterialMatchParams,
+    ScriptSegmentParams,
     VideoAspect,
     VideoConcatMode,
     VideoFitMode,
@@ -46,20 +48,29 @@ from app.models.schema import (
 from app.services import bgm as bgm_service
 from app.services import (
     cache_manager,
+    batch_pipeline,
+    image_motion,
     llm,
     loomloom,
-    material,
     material_plan,
     material_upload,
+    material_matcher,
+    material_matching_workflow,
     metaso_minimax,
     ofox,
-    grok,
     subtitle,
     video,
     voiceover_estimate,
     volcengine_seedance,
     voice,
     webui_task,
+    task_artifacts,
+    task_cleanup,
+    task_retry,
+    generation_presets,
+    segmented_script,
+    local_vision,
+    storage_roots,
 )
 from app.services import elevenlabs_music as elevenlabs_music_service
 from app.services import sonilo as sonilo_service
@@ -68,7 +79,12 @@ from app.services import task as tm
 from app.services import version_checker
 from app.utils.logging_utils import configure_terminal_logger
 from app.utils import utils
+from webui import font_library
+from webui import batch_workspace
+from webui import batch_task_manager
+from webui import generation_preset_panel
 from webui import preview as preview_service
+from webui import task_actions
 
 st.set_page_config(
     page_title="money",
@@ -83,6 +99,8 @@ st.set_page_config(
         "video.\n\nhttps://github.com/harry0703/MoneyPrinterTurbo",
     },
 )
+
+batch_pipeline.ensure_started()
 
 
 # Streamlit 1.59 会在页面右上角默认展示 Deploy、skills nudge 等平台入口。
@@ -110,6 +128,7 @@ VOICE_MODE_UPLOAD = "upload"
 VOICE_MODE_NONE = "none"
 WORKFLOW_LABELS = {
     "ordinary": "完整视频生成",
+    "project_import": "项目批量制作",
     "image_video": "AI 视频生成",
 }
 LOOMLOOM_MAX_POLL_FAILURES = 5
@@ -297,9 +316,10 @@ MATERIAL_POSITION_LABELS = {
     "bottom": "画面靠下",
 }
 MATERIAL_IMAGE_MOTION_LABELS = {
-    "zoom_in": "轻微放大",
+    "zoom_in": "平滑放大",
     "none": "无动效",
 }
+MATERIAL_IMAGE_ZOOM_STRENGTH_LABELS = image_motion.zoom_option_labels()
 # Upload-Post 的 API Key 与发布用户分别在两个页面管理，并且发布用户名称
 # 不等于登录邮箱。集中维护入口可以避免多语言文案各自硬编码 URL 后发生偏差，
 # 也方便用户从 WebUI 直接完成首次配置和后续账号维护。
@@ -897,12 +917,167 @@ def _normalize_task_state(state):
         const.TASK_STATE_COMPLETE,
         const.TASK_STATE_FAILED,
         const.TASK_STATE_PROCESSING,
+        const.TASK_STATE_PAUSE_REQUESTED,
+        const.TASK_STATE_PAUSED,
+        const.TASK_STATE_ALIGNMENT_REQUIRED,
+        const.TASK_STATE_GENERATION_BLOCKED,
     ):
         return state
     try:
         return int(state)
     except (TypeError, ValueError):
         return state
+
+
+def _task_progress_text(task):
+    progress = max(0, min(100, int((task or {}).get("progress", 0) or 0)))
+    current = int((task or {}).get("progress_current", 0) or 0)
+    total = int((task or {}).get("progress_total", 0) or 0)
+    stage = str(
+        (task or {}).get("generation_stage_label")
+        or (task or {}).get("progress_stage")
+        or ""
+    ).strip()
+    if stage == const.PIPELINE_STAGE_SUBTITLE:
+        stage = "正在对齐字幕"
+    if total <= 0:
+        return f"{progress}%"
+    mode = "接着上次继续" if (task or {}).get("progress_resumed") else "本次继续处理"
+    position = f"{current}/{total}"
+    return " · ".join(part for part in (f"{progress}%", stage, position, mode) if part)
+
+
+def _task_control_kind(task):
+    state = _normalize_task_state((task or {}).get("state"))
+    if state in {
+        const.TASK_STATE_PAUSED,
+        const.TASK_STATE_FAILED,
+        const.TASK_STATE_ALIGNMENT_REQUIRED,
+        const.TASK_STATE_GENERATION_BLOCKED,
+    }:
+        return "resume"
+    if state in {const.TASK_STATE_PROCESSING, const.TASK_STATE_PAUSE_REQUESTED}:
+        if state == const.TASK_STATE_PAUSE_REQUESTED or (task or {}).get(
+            "pause_requested"
+        ):
+            return "pausing"
+        return "pause"
+    return "none"
+
+
+def _render_task_control_action(task_id, task, *, key_prefix, compact=False):
+    """Render the same durable pause/resume action in every task surface."""
+    action = _task_control_kind(task)
+    if action == "none":
+        return False
+    if action == "pausing":
+        st.button(
+            tr("Task Pausing"),
+            key=f"pause_task_{key_prefix}_{task_id}",
+            disabled=True,
+            use_container_width=True,
+            icon=":material/hourglass_top:",
+        )
+        return False
+    if action == "pause":
+        if st.button(
+            tr("Pause Task"),
+            key=f"pause_task_{key_prefix}_{task_id}",
+            use_container_width=True,
+            icon=":material/pause:",
+        ):
+            result = webui_task.request_pause(task_id)
+            if result in {"paused", "pause_requested", "complete"}:
+                st.rerun(scope="app")
+            else:
+                st.error(tr("Task Control Failed"))
+            return True
+        return False
+    state = _normalize_task_state((task or {}).get("state"))
+    retrying_failed = state == const.TASK_STATE_FAILED
+    try:
+        if st.button(
+            "继续生成" if retrying_failed else tr("Resume Task"),
+            key=f"resume_task_{key_prefix}_{task_id}",
+            use_container_width=True,
+            icon=":material/play_arrow:",
+        ):
+            if retrying_failed:
+                target_task_id = webui_task.retry_failed_generation(task_id)
+                subject = (task or {}).get("subject") or task_id
+                _add_active_generation_task(target_task_id, subject=subject)
+            else:
+                webui_task.resume_generation(task_id)
+            st.rerun(scope="app")
+            return True
+    except task_retry.MissingRetryInputs as exc:
+        st.error("原任务素材已缺失：" + "、".join(exc.missing_inputs))
+    except ValueError as exc:
+        st.error(str(exc))
+    return False
+
+
+def _render_task_regenerate_action(task_id, *, key_prefix, disabled=False):
+    task_path = str(storage_roots.resolve_task_dir(str(task_id)))
+    has_restore_data = any(
+        os.path.isfile(os.path.join(task_path, file_name))
+        for file_name in ("task-request.json", "script.json")
+    )
+    label = "调整后生成"
+    if st.button(
+        label,
+        key=f"restore_task_{key_prefix}_{task_id}",
+        use_container_width=True,
+        icon=":material/replay:",
+        help=label,
+        disabled=disabled or not has_restore_data,
+    ):
+        _queue_task_restore(task_id)
+        return True
+    return False
+
+
+def _continue_with_estimated_timeline(task_id):
+    request = task_artifacts.read_task_request(task_id)
+    params = request["params"].model_copy(deep=True)
+    params.allow_estimated_timeline = True
+    task_artifacts.write_task_request(
+        task_id,
+        params,
+        stop_at=request.get("stop_at", "video"),
+        source_task_id=request.get("source_task_id"),
+    )
+    webui_task.resume_generation(task_id)
+
+
+def _task_alignment_status(task_id, task):
+    if _normalize_task_state((task or {}).get("state")) == const.TASK_STATE_ALIGNMENT_REQUIRED:
+        return "字幕待对齐", "required", ""
+    mode = str((task or {}).get("timeline_mode") or "")
+    timeline_path = ""
+    summary = {}
+    try:
+        checkpoint = task_artifacts.read_pipeline_checkpoint(task_id)
+        artifacts = checkpoint.get("artifacts") or {}
+        if not mode:
+            mode = str(artifacts.get("timeline_mode") or "")
+        timeline_path = str(artifacts.get("segment_timeline_path") or "")
+        summary = artifacts.get("subtitle_alignment_summary") or {}
+    except (FileNotFoundError, OSError, ValueError):
+        pass
+    labels = {
+        "precise": "精确对齐",
+        "hybrid": "混合对齐",
+        "estimated": "快速估算",
+    }
+    label = labels.get(mode, "")
+    if label and summary:
+        label += (
+            f" · 精确 {int(summary.get('precise') or 0)} 段"
+            f" · 混合 {int(summary.get('hybrid') or 0)} 段"
+            f" · 估算 {int(summary.get('estimated') or 0)} 段"
+        )
+    return label, mode, timeline_path
 
 
 def _active_generation_tasks():
@@ -947,6 +1122,14 @@ def _task_state_label(state, has_video):
         return tr("Task Status Failed")
     if normalized_state == const.TASK_STATE_PROCESSING:
         return tr("Task Status Processing")
+    if normalized_state == const.TASK_STATE_PAUSE_REQUESTED:
+        return tr("Task Pausing")
+    if normalized_state == const.TASK_STATE_PAUSED:
+        return tr("Task Status Paused")
+    if normalized_state == const.TASK_STATE_ALIGNMENT_REQUIRED:
+        return "字幕待对齐"
+    if normalized_state == const.TASK_STATE_GENERATION_BLOCKED:
+        return "生成模式待确认"
     if has_video:
         return tr("Task Status Complete")
     return tr("Task Status History")
@@ -956,27 +1139,56 @@ def _task_state_filter_key(task):
     normalized_state = _normalize_task_state(task.get("state"))
     if normalized_state == const.TASK_STATE_PROCESSING:
         return "processing"
+    if normalized_state == const.TASK_STATE_PAUSE_REQUESTED or task.get(
+        "pause_requested"
+    ):
+        return "processing"
+    if normalized_state == const.TASK_STATE_PAUSED:
+        return "paused"
     if normalized_state == const.TASK_STATE_FAILED:
         return "failed"
+    if normalized_state == const.TASK_STATE_ALIGNMENT_REQUIRED:
+        return "paused"
+    if normalized_state == const.TASK_STATE_GENERATION_BLOCKED:
+        return "paused"
     if normalized_state == const.TASK_STATE_COMPLETE or task["video_file"]:
         return "complete"
     return "history"
 
 
 def _scan_history_tasks(limit=30):
-    tasks_root = utils.task_dir()
-    if not os.path.isdir(tasks_root):
-        return []
-
     # 任务管理 fragment 每两秒刷新一次。先只读取低成本的目录元数据并截取最近
     # 的任务，再解析 script.json 和视频列表，避免历史任务很多时反复扫描全部内容。
     task_entries = []
-    try:
-        with os.scandir(tasks_root) as entries:
+    task_roots = (
+        storage_roots.iter_task_roots()
+        if "storage_roots" in globals()
+        else (utils.task_dir(),)
+    )
+    for tasks_root in task_roots:
+        try:
+            entries = os.scandir(tasks_root)
+        except OSError as e:
+            logger.warning(f"failed to scan task directory: {tasks_root}, {e}")
+            continue
+        with entries:
             for entry in entries:
                 try:
                     if entry.name.startswith(".") or not entry.is_dir(
                         follow_symlinks=False
+                    ):
+                        continue
+                    has_script = os.path.isfile(
+                        os.path.join(entry.path, "script.json")
+                    )
+                    has_recoverable_checkpoint = os.path.isfile(
+                        os.path.join(entry.path, "task-request.json")
+                    ) and os.path.isfile(
+                        os.path.join(entry.path, "pipeline-checkpoint.json")
+                    )
+                    has_final_video = bool(_find_final_task_video(entry.path))
+                    if not (
+                        has_script or has_recoverable_checkpoint or has_final_video
                     ):
                         continue
                     task_entries.append(
@@ -989,9 +1201,6 @@ def _scan_history_tasks(limit=30):
                 except OSError as e:
                     # 单个任务目录可能正在被删除，不应因此让整个任务面板失效。
                     logger.debug(f"skip unavailable task directory: {entry.path}, {e}")
-    except OSError as e:
-        logger.warning(f"failed to scan task directory: {tasks_root}, {e}")
-        return []
 
     task_entries.sort(key=lambda item: item[0], reverse=True)
     tasks = []
@@ -999,6 +1208,35 @@ def _scan_history_tasks(limit=30):
         script_data = _safe_load_task_script(task_path)
         params_data = script_data.get("params", {}) if script_data else {}
         video_file = _find_final_task_video(task_path)
+        recoverable_request = None
+        recoverable_checkpoint = None
+        try:
+            recoverable_checkpoint = task_artifacts.read_pipeline_checkpoint(name)
+            if not video_file:
+                recoverable_request = task_artifacts.read_task_request(name)
+        except (FileNotFoundError, OSError, ValueError):
+            recoverable_request = None
+            recoverable_checkpoint = None
+        if recoverable_request and not params_data:
+            params_data = recoverable_request["params"].model_dump(mode="json")
+        checkpoint_progress = {
+            const.PIPELINE_STAGE_SCRIPT: 10,
+            const.PIPELINE_STAGE_TERMS: 20,
+            const.PIPELINE_STAGE_AUDIO: 30,
+            const.PIPELINE_STAGE_SUBTITLE: 40,
+            const.PIPELINE_STAGE_TIMELINE: 45,
+            const.PIPELINE_STAGE_MATERIALS: 50,
+            getattr(const, "PIPELINE_STAGE_SEGMENTS", "segments"): 70,
+            getattr(const, "PIPELINE_STAGE_CONCAT", "concat"): 90,
+            const.PIPELINE_STAGE_VIDEO: 100,
+        }
+        recoverable = bool(recoverable_request and recoverable_checkpoint)
+        checkpoint_artifacts = (recoverable_checkpoint or {}).get("artifacts", {})
+        progress_detail = checkpoint_artifacts.get("progress_detail") or {}
+        checkpoint_stage = (recoverable_checkpoint or {}).get("stage")
+        has_balanced_checkpoint = isinstance(
+            checkpoint_artifacts.get("balanced_video"), dict
+        )
         subject = (
             params_data.get("video_subject")
             or script_data.get("script", "")[:40]
@@ -1008,11 +1246,56 @@ def _scan_history_tasks(limit=30):
             {
                 "task_id": name,
                 "subject": subject,
-                "state": const.TASK_STATE_COMPLETE if video_file else None,
-                "progress": 100 if video_file else 0,
+                "state": (
+                    const.TASK_STATE_COMPLETE
+                    if video_file
+                    else (
+                        const.TASK_STATE_GENERATION_BLOCKED
+                        if recoverable
+                        and checkpoint_artifacts.get("generation_block_reason")
+                        else (const.TASK_STATE_PAUSED if recoverable else None)
+                    )
+                ),
+                "progress": (
+                    100
+                    if video_file
+                    else checkpoint_progress.get(
+                        (recoverable_checkpoint or {}).get("stage"), 0
+                    )
+                ),
+                "progress_stage": progress_detail.get("stage") or checkpoint_stage,
+                "progress_current": int(progress_detail.get("current") or 0),
+                "progress_total": int(progress_detail.get("total") or 0),
+                "progress_resumed": bool(progress_detail.get("resumed")),
                 "mtime": mtime,
                 "task_path": task_path,
                 "video_file": video_file,
+                "generation_mode_actual": checkpoint_artifacts.get(
+                    "generation_mode_actual"
+                ) or ("balanced" if has_balanced_checkpoint else None),
+                "generation_mode_requested": checkpoint_artifacts.get(
+                    "generation_mode_requested"
+                ) or params_data.get("video_generation_mode"),
+                "generation_encoder_actual": checkpoint_artifacts.get(
+                    "generation_encoder_actual"
+                ) or (
+                    checkpoint_artifacts.get("balanced_video", {}).get("codec")
+                    if has_balanced_checkpoint
+                    else None
+                ),
+                "generation_block_reason": checkpoint_artifacts.get(
+                    "generation_block_reason"
+                ),
+                "generation_stage_label": checkpoint_artifacts.get(
+                    "generation_stage_label"
+                ) or {
+                    getattr(const, "PIPELINE_STAGE_SEGMENTS", "segments"): "分镜渲染",
+                    getattr(const, "PIPELINE_STAGE_CONCAT", "concat"): "片段拼接",
+                    const.PIPELINE_STAGE_VIDEO: "完成",
+                }.get(checkpoint_stage),
+                "generation_fallback_reason": checkpoint_artifacts.get(
+                    "generation_fallback_reason"
+                ),
                 "source": "history",
             }
         )
@@ -1034,7 +1317,7 @@ def _collect_task_summaries(limit=20):
         if not task_id:
             continue
 
-        task_path = os.path.join(utils.task_dir(), task_id)
+        task_path = str(storage_roots.resolve_task_dir(task_id))
         history_task = history_tasks.get(task_id, {})
         video_files = task.get("videos") or []
         video_file = (
@@ -1047,31 +1330,56 @@ def _collect_task_summaries(limit=20):
             or task_id
         )
 
+        pause_requested = bool(task.get("pause_requested"))
         history_tasks[task_id] = {
             "task_id": task_id,
             "subject": subject,
-            "state": task.get("state"),
+            "state": (
+                const.TASK_STATE_PAUSE_REQUESTED
+                if pause_requested
+                and _normalize_task_state(task.get("state"))
+                == const.TASK_STATE_PROCESSING
+                else task.get("state")
+            ),
             "cross_post_state": task.get("cross_post_state"),
+            "pause_requested": pause_requested,
             "progress": int(task.get("progress", 0) or 0),
             "mtime": os.path.getmtime(task_path)
             if os.path.isdir(task_path)
             else history_task.get("mtime", 0),
             "task_path": task_path,
             "video_file": video_file,
+            "generation_mode_actual": task.get("generation_mode_actual")
+            or history_task.get("generation_mode_actual"),
+            "generation_mode_requested": task.get("generation_mode_requested")
+            or history_task.get("generation_mode_requested"),
+            "generation_encoder_actual": task.get("generation_encoder_actual")
+            or history_task.get("generation_encoder_actual"),
+            "generation_block_reason": task.get("generation_block_reason")
+            or history_task.get("generation_block_reason"),
+            "generation_stage_label": task.get("generation_stage_label")
+            or history_task.get("generation_stage_label"),
+            "generation_fallback_reason": task.get("generation_fallback_reason")
+            or history_task.get("generation_fallback_reason"),
             "source": "runtime",
         }
 
     for task_id, active_task in _active_generation_tasks().items():
         history_task = history_tasks.get(task_id, {})
+        if history_task.get("source") == "runtime":
+            # Session state only bridges the tiny interval before the durable
+            # task appears. Once it does, never mask pause or terminal fields.
+            continue
         if history_task and _task_state_filter_key(history_task) in {
             "complete",
             "failed",
+            "paused",
         }:
             # 会话中的 active 标记只负责覆盖任务刚提交到状态存储前的极短窗口。
             # 后台任务结束后必须以真实终态为准，不能把失败任务重新显示为生成中。
             continue
 
-        task_path = os.path.join(utils.task_dir(), task_id)
+        task_path = str(storage_roots.resolve_task_dir(task_id))
         history_tasks[task_id] = {
             "task_id": task_id,
             "subject": active_task.get("subject")
@@ -1083,6 +1391,11 @@ def _collect_task_summaries(limit=20):
             or history_task.get("mtime", datetime.now().timestamp()),
             "task_path": task_path,
             "video_file": history_task.get("video_file", ""),
+            "generation_mode_actual": history_task.get("generation_mode_actual"),
+            "generation_stage_label": history_task.get("generation_stage_label"),
+            "generation_fallback_reason": history_task.get(
+                "generation_fallback_reason"
+            ),
             "source": "active",
         }
 
@@ -1100,9 +1413,16 @@ def _is_headless_server():
 
 
 def _open_task_path(task_path):
-    tasks_root = os.path.abspath(utils.task_dir())
     normalized_path = os.path.abspath(task_path)
-    if not normalized_path.startswith(tasks_root + os.sep):
+    tasks_root = next(
+        (
+            os.path.abspath(str(root))
+            for root in storage_roots.iter_task_roots()
+            if normalized_path.startswith(os.path.abspath(str(root)) + os.sep)
+        ),
+        None,
+    )
+    if tasks_root is None:
         logger.warning(f"invalid task folder path: {normalized_path}")
         return
     if not os.path.isdir(normalized_path):
@@ -1112,16 +1432,18 @@ def _open_task_path(task_path):
         rel_path = os.path.relpath(normalized_path, os.path.dirname(tasks_root)).replace(os.sep, "/")
         st.toast(f"{tr('Open Task Folder')}: ./storage/{rel_path}", icon="📂")
         return
-    webbrowser.open(f"file://{normalized_path}")
+    task_actions.open_directory(normalized_path)
 
 
 def _open_task_video(video_file):
-    tasks_root = os.path.abspath(utils.task_dir())
     normalized_file = os.path.abspath(video_file)
 
     # 视频路径来自任务目录扫描或运行期状态。这里仍然限制只能打开任务目录
     # 内的文件，避免 UI 操作被异常路径扩展成任意本地文件打开能力。
-    if not normalized_file.startswith(tasks_root + os.sep):
+    if not any(
+        normalized_file.startswith(os.path.abspath(str(root)) + os.sep)
+        for root in storage_roots.iter_task_roots()
+    ):
         logger.warning(f"invalid task video path: {normalized_file}")
         return
     if not os.path.isfile(normalized_file):
@@ -1163,12 +1485,14 @@ def _delete_task(task_id, task_path, task_state=None):
         logger.warning(f"refused to delete running task: {task_id}")
         return False
 
-    tasks_root = os.path.abspath(utils.task_dir())
     normalized_path = os.path.abspath(task_path)
 
     # 删除任务会移除任务状态和本地生成文件。这里必须限定在 storage/tasks
     # 下，避免异常 task_path 造成误删其它本地目录。
-    if not normalized_path.startswith(tasks_root + os.sep):
+    if not any(
+        normalized_path.startswith(os.path.abspath(str(root)) + os.sep)
+        for root in storage_roots.iter_task_roots()
+    ):
         logger.warning(f"invalid task folder path for deletion: {normalized_path}")
         return False
 
@@ -1195,11 +1519,23 @@ def _count_processing_tasks(tasks):
     return len(processing_task_ids)
 
 
-def _task_manager_label(processing_count):
+def _task_manager_label(counts):
     label = tr("Task Manager")
-    if processing_count <= 0:
-        return label
-    return f"{label} · {processing_count}"
+    parts = [label]
+    if counts["running"]:
+        parts.append(f"进行中 {counts['running']}")
+    if counts["pending"]:
+        parts.append(f"待生成 {counts['pending']}")
+    return " · ".join(parts)
+
+
+def _task_manager_filter_key(task):
+    key = _task_state_filter_key(task)
+    if key in {"processing", "paused"}:
+        return "running"
+    if key == "failed":
+        return "failed"
+    return "complete"
 
 
 def _build_video_download_name(subject, index, total):
@@ -1239,9 +1575,6 @@ def _render_task_table(filtered_tasks, key_prefix):
             has_video = bool(task["video_file"] and os.path.isfile(task["video_file"]))
             is_processing = _task_state_filter_key(task) == "processing"
             is_busy = is_processing or tm.is_task_busy(task)
-            has_restore_data = os.path.isfile(
-                os.path.join(task["task_path"], "script.json")
-            )
             safe_task_key = "".join(ch if ch.isalnum() else "_" for ch in task_id)[:40]
 
             # 使用 Streamlit 原生 bordered container + columns 保留每行操作。
@@ -1257,10 +1590,30 @@ def _render_task_table(filtered_tasks, key_prefix):
                 row_cols[0].write(_task_state_label(task["state"], has_video))
                 row_cols[1].write(_format_task_time(task["mtime"]))
                 row_cols[2].write(_format_task_subject(task["subject"]))
-                row_cols[3].write(f"{task['progress']}%")
+                actual_mode = task.get("generation_mode_actual")
+                requested_mode = task.get("generation_mode_requested")
+                encoder = task.get("generation_encoder_actual")
+                stage_label = task.get("generation_stage_label")
+                block_reason = task.get("generation_block_reason")
+                generation_details = []
+                if requested_mode:
+                    generation_details.append(f"选择：{requested_mode}")
+                if actual_mode:
+                    generation_details.append(
+                        "实际：均衡模式" if actual_mode == "balanced" else "实际：兼容模式"
+                    )
+                if encoder:
+                    generation_details.append(f"编码器：{encoder}")
+                if stage_label:
+                    generation_details.append(str(stage_label))
+                if block_reason:
+                    generation_details.append(f"阻断原因：{block_reason}")
+                if generation_details:
+                    row_cols[2].caption(" · ".join(generation_details))
+                row_cols[3].write(_task_progress_text(task))
 
                 action_cols = row_cols[4].columns(
-                    4,
+                    6,
                     vertical_alignment="center",
                     gap="small",
                 )
@@ -1288,18 +1641,32 @@ def _render_task_table(filtered_tasks, key_prefix):
                         _open_task_path(task["task_path"])
 
                 with action_cols[2]:
-                    restore_label = tr("Regenerate Task")
-                    if st.button(
-                        restore_label,
-                        key=f"restore_task_{key_prefix}_{task_id}",
-                        use_container_width=True,
-                        icon=":material/replay:",
-                        help=restore_label,
-                        disabled=is_processing or not has_restore_data,
-                    ):
-                        _queue_task_restore(task_id)
+                    _render_task_control_action(
+                        task_id,
+                        task,
+                        key_prefix=key_prefix,
+                        compact=True,
+                    )
 
                 with action_cols[3]:
+                    _render_task_regenerate_action(
+                        task_id,
+                        key_prefix=key_prefix,
+                        disabled=is_processing,
+                    )
+
+                with action_cols[4]:
+                    if st.button(
+                        "清理空间",
+                        key=f"cleanup_task_{key_prefix}_{task_id}",
+                        use_container_width=True,
+                        icon=":material/cleaning_services:",
+                        help="清理空间",
+                        disabled=is_busy,
+                    ):
+                        st.session_state["cleanup_task_candidate"] = task_id
+
+                with action_cols[5]:
                     delete_label = tr("Delete Task")
                     delete_help = (
                         f"{delete_label} ({tr('Task Status Processing')})"
@@ -1320,36 +1687,80 @@ def _render_task_table(filtered_tasks, key_prefix):
                         else:
                             st.error(tr("Task Delete Failed"))
 
+                if st.session_state.get("cleanup_task_candidate") == task_id:
+                    try:
+                        cleanup_plan = task_cleanup.build_cleanup_plan(task_id)
+                    except (FileNotFoundError, task_cleanup.UnsafeCleanupPath) as exc:
+                        st.error(f"无法扫描可清理文件：{exc}")
+                    else:
+                        st.info(
+                            f"预计释放 {_format_file_size(cleanup_plan.reclaimable_bytes)}，"
+                            f"共 {len(cleanup_plan.entries)} 个素材或中间文件。"
+                        )
+                        if cleanup_plan.removes_retry_inputs:
+                            st.warning("清理后将无法复用原素材一键重新生成。")
+                        choices = st.columns(3)
+                        if choices[0].button(
+                            "只删除素材和中间文件",
+                            key=f"confirm_cleanup_task_{task_id}",
+                        ):
+                            result = task_cleanup.clean_reclaimable(cleanup_plan)
+                            st.session_state.pop("cleanup_task_candidate", None)
+                            st.toast(f"已释放 {_format_file_size(result.deleted_bytes)}")
+                            st.rerun(scope="app")
+                        if choices[1].button(
+                            "删除整个任务",
+                            key=f"confirm_delete_whole_task_{task_id}",
+                        ):
+                            if _delete_task(task_id, task["task_path"], task["state"]):
+                                st.session_state.pop("cleanup_task_candidate", None)
+                                st.rerun(scope="app")
+                        if choices[2].button(
+                            "取消", key=f"cancel_cleanup_task_{task_id}"
+                        ):
+                            st.session_state.pop("cleanup_task_candidate", None)
 
-def _render_task_manager_panel(tasks=None):
+
+def _render_task_manager_panel(tasks=None, batches=None):
     tasks = tasks if tasks is not None else _collect_task_summaries()
-    if not tasks:
-        st.info(tr("No Tasks Yet"))
+    batches = batches if batches is not None else batch_task_manager.collect_batch_summaries()
+    labels = {
+        "all": "全部",
+        "pending": "待生成",
+        "running": "进行中",
+        "complete": "已完成",
+        "failed": "失败",
+    }
+    selected = st.segmented_control(
+        "任务筛选",
+        options=list(labels),
+        format_func=labels.get,
+        default="all",
+        key="unified_task_manager_filter",
+    ) or "all"
+    visible_batches = [
+        item for item in batches if selected == "all" or item.filter_key == selected
+    ]
+    visible_tasks = [
+        task
+        for task in tasks
+        if selected == "all" or _task_manager_filter_key(task) == selected
+    ]
+    batch_task_manager.render_batch_task_manager(
+        visible_batches,
+        selected="all",
+        show_filter=False,
+    )
+    if visible_batches and visible_tasks:
+        st.divider()
+    if not visible_tasks and not visible_batches:
+        st.info(f"暂无{labels[selected]}任务")
+        return
+    if not visible_tasks:
+        _render_task_video_preview()
         return
 
-    # Streamlit 1.59 支持有状态 Tabs 的惰性渲染。切换时只重新构建当前列表，
-    # 避免定时 Fragment 每两秒重复创建四套任务行和操作按钮。
-    status_tabs = [
-        ("all", tr("All Tasks")),
-        ("processing", tr("Task Status Processing")),
-        ("complete", tr("Task Status Complete")),
-        ("failed", tr("Task Status Failed")),
-    ]
-    tabs = st.tabs(
-        [label for _, label in status_tabs],
-        key="task_manager_status_tabs",
-        on_change="rerun",
-    )
-    for (status_key, _), tab in zip(status_tabs, tabs):
-        if not tab.open:
-            continue
-        with tab:
-            filtered_tasks = [
-                task
-                for task in tasks
-                if status_key == "all" or _task_state_filter_key(task) == status_key
-            ]
-            _render_task_table(filtered_tasks, status_key)
+    _render_task_table(visible_tasks, selected)
 
     _render_task_video_preview()
 
@@ -1360,9 +1771,12 @@ def _render_task_video_preview():
     if not preview_file:
         return
 
-    tasks_root = os.path.abspath(utils.task_dir())
     if not (
-        preview_file.startswith(tasks_root + os.sep) and os.path.isfile(preview_file)
+        any(
+            preview_file.startswith(os.path.abspath(str(root)) + os.sep)
+            for root in storage_roots.iter_task_roots()
+        )
+        and os.path.isfile(preview_file)
     ):
         st.session_state.pop("task_preview_video_file", None)
         return
@@ -1388,40 +1802,53 @@ def _render_task_manager_entry():
     # 任务可能由当前页面或其它页面触发生成。入口单独用 fragment 定时刷新，
     # 只更新任务数量和 popover 内容，不打断主页面表单输入。
     task_summaries = _collect_task_summaries()
-    processing_task_count = _count_processing_tasks(task_summaries)
+    batches = batch_task_manager.collect_batch_summaries()
+    counted_tasks = [
+        {**task, "filter_key": _task_manager_filter_key(task)}
+        for task in task_summaries
+    ]
+    counts = batch_task_manager.task_manager_counts(counted_tasks, batches)
     with st.container(key="task_manager_entry", width="content"):
         with st.popover(
-            _task_manager_label(processing_task_count),
+            _task_manager_label(counts),
             width="content",
             key=(
                 "task_manager_popover_"
                 f"{st.session_state.get('task_manager_popover_nonce', 0)}"
             ),
         ):
-            _render_task_manager_panel(task_summaries)
+            _render_task_manager_panel(task_summaries, batches)
 
 
 def _load_task_restore_payload(task_id):
-    tasks_root = os.path.realpath(utils.task_dir())
-    task_path = os.path.realpath(os.path.join(tasks_root, str(task_id)))
-    try:
-        if os.path.commonpath([tasks_root, task_path]) != tasks_root:
-            raise ValueError("task path is outside the task directory")
-    except ValueError as e:
-        logger.warning(f"invalid task restore path: {task_id}, {e}")
+    if "storage_roots" not in globals():
+        tasks_root = os.path.realpath(utils.task_dir())
+        task_path = os.path.realpath(os.path.join(tasks_root, str(task_id)))
+        registered_roots = (tasks_root,)
+    else:
+        task_path = os.path.realpath(storage_roots.resolve_task_dir(str(task_id)))
+        registered_roots = tuple(storage_roots.iter_task_roots())
+    if not any(
+        task_path.startswith(os.path.realpath(root) + os.sep)
+        for root in registered_roots
+    ):
+        logger.warning(f"invalid task restore path: {task_id}")
         return None
 
     script_data = _safe_load_task_script(task_path)
-    raw_params = script_data.get("params")
-    if not isinstance(raw_params, dict):
-        logger.warning(f"task has no restorable parameters: {task_id}")
-        return None
-
-    params_input = dict(raw_params)
-    if script_data.get("script"):
-        params_input["video_script"] = script_data["script"]
-    if script_data.get("search_terms"):
-        params_input["video_terms"] = script_data["search_terms"]
+    try:
+        saved_request = task_artifacts.read_task_request(str(task_id))
+        params_input = saved_request["params"].model_dump(mode="json")
+    except (FileNotFoundError, OSError, ValueError):
+        raw_params = script_data.get("params")
+        if not isinstance(raw_params, dict):
+            logger.warning(f"task has no restorable parameters: {task_id}")
+            return None
+        params_input = dict(raw_params)
+        if script_data.get("script"):
+            params_input["video_script"] = script_data["script"]
+        if script_data.get("search_terms"):
+            params_input["video_terms"] = script_data["search_terms"]
 
     try:
         params = VideoParams.model_validate(params_input).model_dump(mode="json")
@@ -1429,10 +1856,40 @@ def _load_task_restore_payload(task_id):
         logger.warning(f"failed to validate task restore parameters: {task_id}, {e}")
         return None
 
+    reusable_inputs = {}
+    material_paths = []
+    for entry in params.get("video_materials") or []:
+        raw_path = entry.get("url") if isinstance(entry, dict) else None
+        if raw_path:
+            material_paths.append(raw_path)
+    candidate_inputs = {
+        "video_materials": material_paths,
+        "custom_audio_file": params.get("custom_audio_file") or "",
+    }
+    for field, values in candidate_inputs.items():
+        paths = values if isinstance(values, list) else [values]
+        safe_paths = []
+        for raw_path in paths:
+            if not raw_path:
+                continue
+            resolved = os.path.realpath(raw_path)
+            try:
+                if (
+                    os.path.commonpath([task_path, resolved]) == task_path
+                    and os.path.isfile(resolved)
+                ):
+                    safe_paths.append(resolved)
+            except ValueError:
+                continue
+        if safe_paths:
+            reusable_inputs[field] = safe_paths if isinstance(values, list) else safe_paths[0]
+
     return {
         "task_id": str(task_id),
+        "source_task_id": str(task_id),
         "subject": params.get("video_subject") or script_data.get("script") or task_id,
         "params": params,
+        "reusable_inputs": reusable_inputs,
     }
 
 
@@ -1504,12 +1961,28 @@ def _apply_pending_task_restore():
         return False
 
     _apply_restored_params(payload["params"])
+    st.session_state["regeneration_source_task_id"] = payload.get(
+        "source_task_id", payload["task_id"]
+    )
+    st.session_state["regeneration_reusable_inputs"] = payload.get(
+        "reusable_inputs", {}
+    )
+    st.session_state["regeneration_reuse_original_inputs"] = bool(
+        payload.get("reuse_original_inputs", True)
+    )
+    reusable = payload.get("reusable_inputs") or {}
+    requirements = st.session_state.get("task_restore_upload_requirements", {})
+    if reusable.get("video_materials"):
+        requirements["local_materials"] = False
+    if reusable.get("custom_audio_file"):
+        requirements["custom_audio"] = False
+    st.session_state["task_restore_upload_requirements"] = requirements
     st.session_state["task_restore_succeeded"] = True
     logger.info(f"restored task configuration: {payload['task_id']}")
     return True
 
 
-def _apply_restored_params(params):
+def _apply_restored_params(params, *, preserve_task_inputs=False):
     """
     把一份完整的生成参数写回页面控件状态。
 
@@ -1517,14 +1990,14 @@ def _apply_restored_params(params):
     新增字段时只更新其中一条路径。调用方必须在渲染任何控件之前执行，否则
     Streamlit 会拒绝修改已经实例化的控件状态。
     """
-    video_terms = params.get("video_terms") or ""
-    if isinstance(video_terms, list):
-        video_terms = ", ".join(str(term) for term in video_terms)
-
     # 文案与高级脚本设置。
-    st.session_state["video_subject"] = params.get("video_subject") or ""
-    st.session_state["video_script"] = params.get("video_script") or ""
-    st.session_state["video_terms"] = str(video_terms)
+    if not preserve_task_inputs:
+        video_terms = params.get("video_terms") or ""
+        if isinstance(video_terms, list):
+            video_terms = ", ".join(str(term) for term in video_terms)
+        st.session_state["video_subject"] = params.get("video_subject") or ""
+        st.session_state["video_script"] = params.get("video_script") or ""
+        st.session_state["video_terms"] = str(video_terms)
     _set_stable_widget_value(
         "script_language_select", params.get("video_language") or ""
     )
@@ -1585,7 +2058,8 @@ def _apply_restored_params(params):
     bgm_type = params.get("bgm_type") or ""
     _set_stable_widget_value("bgm_type_select", bgm_type)
     _set_stable_widget_value("bgm_volume_select", params.get("bgm_volume", 0.2))
-    st.session_state["custom_bgm_file_input"] = params.get("bgm_file") or ""
+    if not preserve_task_inputs:
+        st.session_state["custom_bgm_file_input"] = params.get("bgm_file") or ""
     st.session_state["sonilo_bgm_prompt_input"] = (
         params.get("video_music_prompt") or params.get("sonilo_bgm_prompt") or ""
     )
@@ -1602,7 +2076,7 @@ def _apply_restored_params(params):
         "subtitle_position_select", params.get("subtitle_position") or "bottom"
     )
     custom_position = min(100.0, max(0.0, float(params.get("custom_position", 70.0))))
-    st.session_state["custom_position_input"] = str(custom_position)
+    st.session_state["custom_position_input"] = custom_position
     st.session_state["font_color_picker"] = params.get("text_fore_color") or "#FFFFFF"
     st.session_state["font_size_slider"] = min(
         100, max(30, int(params.get("font_size", 60)))
@@ -1620,16 +2094,17 @@ def _apply_restored_params(params):
         params.get("rounded_subtitle_background", False) and background_enabled
     )
 
-    st.session_state.pop("local_video_materials_uploader", None)
-    # 历史任务只保存素材路径，不能保证这些文件在当前环境仍然存在。
-    # 同时清空当前页面已缓存的上传素材，避免恢复后误用另一个任务的文件。
-    st.session_state["local_video_materials"] = []
-    st.session_state.pop("custom_audio_file_uploader", None)
-    st.session_state.pop("custom_bgm_uploader", None)
-    st.session_state.pop("custom_bgm_validation", None)
-    st.session_state["task_restore_upload_requirements"] = (
-        _build_restore_upload_requirements(params)
-    )
+    if not preserve_task_inputs:
+        st.session_state.pop("local_video_materials_uploader", None)
+        # 历史任务只保存素材路径，不能保证这些文件在当前环境仍然存在。
+        # 同时清空当前页面已缓存的上传素材，避免恢复后误用另一个任务的文件。
+        st.session_state["local_video_materials"] = []
+        st.session_state.pop("custom_audio_file_uploader", None)
+        st.session_state.pop("custom_bgm_uploader", None)
+        st.session_state.pop("custom_bgm_validation", None)
+        st.session_state["task_restore_upload_requirements"] = (
+            _build_restore_upload_requirements(params)
+        )
 
     return True
 
@@ -1654,6 +2129,13 @@ def _render_task_restore_dialog(task_id):
 
     st.write(tr("Regenerate Task Confirmation"))
     st.caption(_format_task_subject(payload["subject"], max_length=80))
+    reusable_inputs = payload.get("reusable_inputs") or {}
+    if reusable_inputs:
+        payload["reuse_original_inputs"] = st.checkbox(
+            "复用原任务中仍然有效的上传素材和配音",
+            value=True,
+            key=f"reuse_original_inputs_{task_id}",
+        )
     cancel_col, load_col = st.columns(2)
     if cancel_col.button(
         tr("Cancel"),
@@ -1831,13 +2313,7 @@ support_locales = [
 def get_all_fonts():
     # 字体目录很少变化，但 Streamlit 每次控件交互都会 rerun 页面。短周期缓存
     # 可以避免连续重复 os.walk，同时保证新增字体后最多 30 秒即可被发现。
-    fonts = []
-    for root, dirs, files in os.walk(font_dir):
-        for file in files:
-            if file.endswith(".ttf") or file.endswith(".ttc"):
-                fonts.append(file)
-    fonts.sort()
-    return fonts
+    return font_library.discover_font_choices(font_dir)
 
 
 @st.cache_data(ttl=30, show_spinner=False)
@@ -1868,7 +2344,7 @@ def open_task_folder(task_id):
             return
 
         if os.path.isdir(path):
-            webbrowser.open(f"file://{path}")
+            task_actions.open_directory(path)
     except Exception as e:
         logger.exception(f"failed to open task folder: task_id={task_id}, error={e}")
 
@@ -1979,13 +2455,125 @@ def _render_generation_task_snapshot(task_id, task):
         return
 
     state = _normalize_task_state(task.get("state"))
+    if state == const.TASK_STATE_PROCESSING and task.get("pause_requested"):
+        state = const.TASK_STATE_PAUSE_REQUESTED
     progress = max(0, min(100, int(task.get("progress", 0) or 0)))
+    if "_task_alignment_status" in globals():
+        alignment_label, alignment_mode, timeline_path = _task_alignment_status(
+            task_id, task
+        )
+    else:
+        alignment_label, alignment_mode, timeline_path = "", "", ""
+    if alignment_label:
+        st.caption(f"字幕与口播：{alignment_label}")
     if state == const.TASK_STATE_PROCESSING:
         st.info(tr("Generating Video"))
         st.progress(
             progress,
-            text=f"{tr('Task Progress')}: {progress}%",
+            text=f"{tr('Task Progress')}: {_task_progress_text(task)}",
         )
+        _render_task_control_action(
+            task_id, task, key_prefix="current", compact=False
+        )
+        _render_generation_logs(task_id)
+        return
+
+    if state == const.TASK_STATE_PAUSE_REQUESTED:
+        st.info(tr("Task Pausing"))
+        st.progress(progress, text=f"{tr('Task Progress')}: {_task_progress_text(task)}")
+        _render_task_control_action(task_id, task, key_prefix="current")
+        _render_generation_logs(task_id)
+        return
+
+    if state == const.TASK_STATE_PAUSED:
+        st.info(tr("Task Status Paused"))
+        st.progress(progress, text=f"{tr('Task Progress')}: {_task_progress_text(task)}")
+        if task.get("resume_error"):
+            st.warning(str(task["resume_error"]))
+        _render_task_control_action(task_id, task, key_prefix="current")
+        _render_task_regenerate_action(task_id, key_prefix="current")
+        _render_generation_logs(task_id)
+        return
+
+    if state == const.TASK_STATE_ALIGNMENT_REQUIRED:
+        st.warning(
+            "字幕待对齐：系统没有拿到足够可靠的语音时间点，已保留配音和字幕，"
+            "不会继续生成可能在中段错位的成片。"
+        )
+        st.progress(progress, text=f"{tr('Task Progress')}: {_task_progress_text(task)}")
+        action_cols = st.columns(2)
+        if action_cols[0].button(
+            "仅重试估算片段",
+            key=f"retry_alignment_{task_id}",
+            use_container_width=True,
+        ):
+            try:
+                webui_task.resume_generation(
+                    task_id, retry_estimated_alignment=True
+                )
+                st.rerun(scope="app")
+            except ValueError as exc:
+                st.error(str(exc))
+        confirm_estimated = st.checkbox(
+            "我确认使用快速估算继续（中段字幕可能有偏差）",
+            key=f"confirm_estimated_timeline_{task_id}",
+        )
+        if action_cols[1].button(
+            "使用快速估算继续",
+            key=f"continue_estimated_timeline_{task_id}",
+            disabled=not confirm_estimated,
+            use_container_width=True,
+        ):
+            try:
+                _continue_with_estimated_timeline(task_id)
+                st.rerun(scope="app")
+            except (FileNotFoundError, OSError, ValueError) as exc:
+                st.error(str(exc))
+        _render_task_regenerate_action(task_id, key_prefix="current")
+        _render_generation_logs(task_id)
+        return
+
+    if state == const.TASK_STATE_GENERATION_BLOCKED:
+        requested_mode = str(task.get("generation_mode_requested") or "balanced")
+        actual_mode = task.get("generation_mode_actual")
+        encoder = task.get("generation_encoder_actual")
+        reason = str(task.get("generation_block_reason") or "unknown")
+        st.warning(
+            "均衡模式已在编码前停止，没有自动切换兼容模式。"
+            f"选择模式：{requested_mode}；实际模式：{actual_mode or '尚未开始'}；"
+            f"编码器：{encoder or '尚未选择'}；阻断原因：{reason}。"
+        )
+        st.progress(progress, text=f"{tr('Task Progress')}: {_task_progress_text(task)}")
+        action_cols = st.columns(2)
+        if action_cols[0].button(
+            "重试均衡检查",
+            key=f"retry_balanced_mode_{task_id}",
+            use_container_width=True,
+        ):
+            try:
+                webui_task.resume_generation(task_id, requested_mode="balanced")
+                st.rerun(scope="app")
+            except ValueError as exc:
+                st.error(str(exc))
+        confirm_compatibility = st.checkbox(
+            "我确认本次任务改用兼容模式",
+            key=f"confirm_compatibility_mode_{task_id}",
+        )
+        if action_cols[1].button(
+            "确认改用兼容模式",
+            key=f"switch_compatibility_mode_{task_id}",
+            disabled=not confirm_compatibility,
+            use_container_width=True,
+        ):
+            try:
+                webui_task.resume_generation(
+                    task_id,
+                    requested_mode="compatibility",
+                    confirm_mode_change=True,
+                )
+                st.rerun(scope="app")
+            except ValueError as exc:
+                st.error(str(exc))
         _render_generation_logs(task_id)
         return
 
@@ -1993,16 +2581,37 @@ def _render_generation_task_snapshot(task_id, task):
         error = str(task.get("error") or "").strip()
         message = tr("Video Generation Failed")
         st.error(f"{message}: {error}" if error else message)
+        if task.get("resume_error"):
+            st.warning(str(task["resume_error"]))
+        _render_task_control_action(task_id, task, key_prefix="current")
+        _render_task_regenerate_action(task_id, key_prefix="current")
         _render_generation_logs(task_id)
         return
 
     video_files = task.get("videos") or []
     if state != const.TASK_STATE_COMPLETE or not video_files:
         st.error(tr("Video Generation Failed"))
+        _render_task_regenerate_action(task_id, key_prefix="current")
         _render_generation_logs(task_id)
         return
 
     st.success(tr("Video Generation Completed"))
+    preview_start_time = 0.0
+    if alignment_mode == "precise" and timeline_path:
+        preview_points = preview_service.load_timeline_preview_points(timeline_path)
+        if preview_points:
+            selected_point = st.selectbox(
+                "对齐预览位置",
+                preview_points,
+                format_func=lambda item: {
+                    "start": "开头",
+                    "middle": "中段",
+                    "end": "结尾",
+                }.get(item["position"], item["position"])
+                + f" · {item['title']} · {item['timestamp']:.1f} 秒",
+                key=f"alignment_preview_point_{task_id}",
+            )
+            preview_start_time = selected_point["timestamp"]
     for warning in task.get("warnings") or []:
         if isinstance(warning, Mapping) and warning.get("code") == "sonilo_bgm_failed":
             st.warning(
@@ -2026,7 +2635,10 @@ def _render_generation_task_snapshot(task_id, task):
         player_cols = st.columns(len(video_files) * 2 + 1)
         for i, url in enumerate(video_files):
             with player_cols[i * 2 + 1]:
-                st.video(url)
+                if preview_start_time > 0:
+                    st.video(url, start_time=preview_start_time)
+                else:
+                    st.video(url)
                 if not os.path.isfile(url):
                     logger.warning(
                         f"generated video is unavailable for download: "
@@ -2059,6 +2671,7 @@ def _render_generation_task_snapshot(task_id, task):
             f"video_files={video_files}, error={exc}"
         )
 
+    _render_task_regenerate_action(task_id, key_prefix="current")
     _render_generation_logs(task_id)
     if st.session_state.get("handled_generation_task_id") != task_id:
         # Fragment 可能重复渲染同一个完成任务。无论是否开启自动打开目录，
@@ -2082,7 +2695,13 @@ def _render_running_generation_task(task_id):
         return
 
     state = _normalize_task_state((task or {}).get("state"))
-    if state in {const.TASK_STATE_COMPLETE, const.TASK_STATE_FAILED}:
+    if state in {
+        const.TASK_STATE_COMPLETE,
+        const.TASK_STATE_FAILED,
+        const.TASK_STATE_PAUSED,
+        const.TASK_STATE_ALIGNMENT_REQUIRED,
+        const.TASK_STATE_GENERATION_BLOCKED,
+    }:
         _remove_active_generation_task(task_id)
         # 完整页面脚本现在没有耗时生成逻辑，可以安全 rerun 并把结果改为静态
         # 渲染。这样任务结束后不会让浏览器永久保留一个两秒轮询的 Fragment。
@@ -2107,7 +2726,13 @@ def _render_current_generation_task():
         return
 
     state = _normalize_task_state((task or {}).get("state"))
-    if state in {const.TASK_STATE_COMPLETE, const.TASK_STATE_FAILED}:
+    if state in {
+        const.TASK_STATE_COMPLETE,
+        const.TASK_STATE_FAILED,
+        const.TASK_STATE_PAUSED,
+        const.TASK_STATE_ALIGNMENT_REQUIRED,
+        const.TASK_STATE_GENERATION_BLOCKED,
+    }:
         _remove_active_generation_task(task_id)
         _render_generation_task_snapshot(task_id, task)
         return
@@ -2501,7 +3126,7 @@ def reset_subtitle_settings():
     st.session_state["subtitle_enabled_checkbox"] = defaults["subtitle_enabled"]
     _set_stable_widget_value("font_name_select", defaults["font_name"])
     _set_stable_widget_value("subtitle_position_select", defaults["subtitle_position"])
-    st.session_state["custom_position_input"] = str(defaults["custom_position"])
+    st.session_state["custom_position_input"] = float(defaults["custom_position"])
     st.session_state["font_color_picker"] = defaults["text_fore_color"]
     st.session_state["font_size_slider"] = defaults["font_size"]
     st.session_state["stroke_color_picker"] = defaults["stroke_color"]
@@ -2627,6 +3252,121 @@ def _format_file_size(size_bytes):
             return f"{size:.0f} {unit}" if unit in ("B", "KB") else f"{size:.2f} {unit}"
         size /= 1024
     return f"{size_bytes} B"
+
+
+def _choose_storage_directory():
+    """Open the native Windows picker when a desktop is available."""
+    if not sys.platform.startswith("win"):
+        return ""
+    try:
+        import tkinter
+        from tkinter import filedialog
+
+        root = tkinter.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        try:
+            return filedialog.askdirectory(
+                title="选择 money 数据目录",
+                initialdir=str(storage_roots.current_root()),
+            )
+        finally:
+            root.destroy()
+    except Exception as exc:
+        logger.debug(f"native storage directory picker unavailable: {exc}")
+        return ""
+
+
+def _render_storage_location_settings(panel):
+    with panel:
+        st.subheader("数据存储位置")
+        st.caption("更换目录只影响之后新建的任务；旧任务不会搬家，仍会保留在任务管理中。")
+        current = storage_roots.current_root()
+        pending_path = st.session_state.pop("pending_data_root_path", None)
+        if pending_path:
+            st.session_state["data_root_path"] = pending_path
+        path_value = st.text_input(
+            "新任务数据目录",
+            value=str(current),
+            key="data_root_path",
+        )
+        if st.button("选择文件夹", key="choose_data_root", use_container_width=True):
+            selected = _choose_storage_directory()
+            if selected:
+                st.session_state["pending_data_root_path"] = selected
+                st.rerun(scope="fragment")
+        validation = storage_roots.validate_root(path_value)
+        if validation.writable:
+            st.caption(
+                f"可用空间：{validation.free_bytes / (1024 ** 3):.2f} GB · "
+                f"规范路径：{validation.path}"
+            )
+        else:
+            st.error(f"目录不可用：{validation.error}")
+        active = batch_pipeline.active_batch_count() + _count_processing_tasks(
+            _collect_task_summaries()
+        )
+        if active:
+            st.warning(f"当前有 {active} 个批次正在执行，完成或暂停后才能切换目录。")
+        if st.button(
+            "保存数据目录",
+            key="save_data_root",
+            type="primary",
+            use_container_width=True,
+            disabled=active > 0 or not validation.writable,
+        ):
+            try:
+                changed = storage_roots.set_current_root(
+                    validation.path, active_batch_count=active
+                )
+            except (storage_roots.StorageRootError, OSError) as exc:
+                st.error(f"保存失败：{exc}")
+            else:
+                st.success(f"新任务将保存到：{changed.path}")
+
+        historical = [
+            item for item in storage_roots.configured_roots() if not item.current
+        ]
+        if historical:
+            with st.expander("历史数据目录", expanded=False):
+                for item in historical:
+                    state = "可用" if item.available else "暂不可用"
+                    st.caption(f"{item.path} · {state}")
+        auto_clean = st.checkbox(
+            "成片成功后自动清理素材和中间文件",
+            value=bool(config.app.get("auto_clean_completed_tasks", False)),
+            key="auto_clean_completed_tasks",
+            help="仅在最终成片通过校验后执行；会保留成片、任务配置、匹配结果和历史记录。",
+        )
+        _set_runtime_config("app", "auto_clean_completed_tasks", auto_clean)
+
+
+def _render_storage_cleanup_settings(panel):
+    with panel:
+        st.subheader("空间占用")
+        usage = task_cleanup.storage_usage(storage_roots.current_root())
+        labels = {
+            "task_reclaimable": "任务素材和中间文件",
+            "finals": "最终成片",
+            "video_cache": "视频缓存",
+            "image_cache": "图片缓存",
+            "material_search_cache": "素材搜索缓存",
+            "vision_cache": "画面分析缓存",
+            "temp": "临时文件",
+        }
+        st.dataframe(
+            [
+                {
+                    "类别": labels.get(item.category, item.category),
+                    "文件数": item.file_count,
+                    "占用": _format_file_size(item.bytes),
+                }
+                for item in usage
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+        st.caption("任务素材清理由任务管理中的批次或单任务入口执行，删除前会显示可释放空间。")
 
 
 @st.cache_data(ttl=30, show_spinner=False)
@@ -2884,11 +3624,7 @@ def _parse_key_backup(raw_bytes, config_sections):
 
 def _build_settings_preset_payload(params, app_version):
     """构造生成参数预设文件内容。"""
-    preset_params = {
-        key: value
-        for key, value in params.items()
-        if key not in PRESET_EXCLUDED_PARAM_KEYS
-    }
+    preset_params = generation_presets.project_preset_params(params)
     return {
         "schema": SETTINGS_PRESET_SCHEMA,
         "version": SETTINGS_PRESET_VERSION,
@@ -2911,14 +3647,7 @@ def _parse_settings_preset(raw_bytes):
     if not isinstance(preset_params, dict):
         raise ValueError("settings preset file has no params object")
 
-    params_input = {
-        key: value
-        for key, value in preset_params.items()
-        if key not in PRESET_EXCLUDED_PARAM_KEYS
-    }
-    # video_subject 是 VideoParams 的必填字段，但预设允许只保存风格设置。
-    params_input.setdefault("video_subject", "")
-    return VideoParams.model_validate(params_input).model_dump(mode="json")
+    return generation_presets.validate_preset_params(preset_params)
 
 
 def _apply_key_backup(restored_keys):
@@ -3194,6 +3923,8 @@ def _render_settings_dialog():
             )
             _set_runtime_config("ui", "hide_log", hide_log)
 
+        _render_storage_location_settings(cache_config_panel)
+        _render_storage_cleanup_settings(cache_config_panel)
         _render_cache_management_settings(cache_config_panel)
         # 密钥恢复会写回配置并清除密码控件状态，必须在下面渲染这些控件之前执行。
         _render_key_backup_settings(key_backup_panel)
@@ -4646,30 +5377,6 @@ def _render_compact_video_settings(panel, params):
                     key="local_video_materials_uploader",
                 )
 
-            video_aspect_ratios = [
-                (tr("Portrait"), VideoAspect.portrait.value),
-                (tr("Landscape"), VideoAspect.landscape.value),
-            ]
-            video_aspect_values = [value for _, value in video_aspect_ratios]
-            video_aspect_config_key = f"video_aspect_{params.video_source}"
-            selected_aspect_ratio = stable_selectbox(
-                tr("Video Ratio"),
-                options=video_aspect_values,
-                default_value=_saved_ui_choice(
-                    video_aspect_config_key,
-                    video_aspect_values,
-                    VideoAspect.portrait.value,
-                ),
-                key=f"video_aspect_for_{params.video_source}",
-                format_func=lambda value: dict(
-                    (v, label) for label, v in video_aspect_ratios
-                )[value],
-            )
-            params.video_aspect = VideoAspect(selected_aspect_ratio)
-            _set_runtime_config(
-                "ui", video_aspect_config_key, params.video_aspect.value
-            )
-
     params.video_concat_mode = VideoConcatMode.sequential
     params.video_transition_mode = VideoTransitionMode.none
     params.video_clip_speed = _saved_ui_number("video_clip_speed", 1.0, 0.5, 2.0)
@@ -5963,7 +6670,13 @@ def _render_background_music_settings(params, elevenlabs_api_key_rendered=False)
     return uploaded_bgm_file
 
 
-def _render_audio_settings(panel, params):
+def _render_audio_settings(
+    panel,
+    params,
+    *,
+    preview_script=None,
+    preview_voice_name=None,
+):
     """渲染音频设置并返回上传音频与当前配音模式。"""
     with panel:
         with st.container(border=True):
@@ -6489,11 +7202,22 @@ def _render_audio_settings(panel, params):
                 _set_runtime_config("ui", "voice_rate", params.voice_rate)
 
                 # 试听必须位于音量和语速控件之后，确保调用使用当前控件值。
+                # 批量入口可以只覆盖试听所用的文案和音色，不会把某个
+                # 任务的参数写回批量统一设置。
+                preview_params = params
+                effective_preview_voice = voice_name
+                if preview_script is not None or preview_voice_name:
+                    preview_params = params.model_copy(deep=True)
+                    if preview_script is not None:
+                        preview_params.video_script = str(preview_script or "")
+                    if preview_voice_name in friendly_names:
+                        effective_preview_voice = preview_voice_name
+                        preview_params.voice_name = preview_voice_name
                 _render_voice_preview(
-                    params,
+                    preview_params,
                     friendly_names,
                     selected_tts_server,
-                    voice_name,
+                    effective_preview_voice,
                 )
             elif voice_mode == VOICE_MODE_UPLOAD:
                 custom_audio_file_types = sorted(
@@ -6552,10 +7276,10 @@ def _render_audio_settings(panel, params):
                 params,
                 elevenlabs_api_key_rendered=elevenlabs_api_key_rendered,
             )
-    return uploaded_audio_file, uploaded_bgm_file, voice_mode
+    return uploaded_audio_file, uploaded_bgm_file, voice_mode, friendly_names
 
 
-def _render_subtitle_settings(panel, params):
+def _render_subtitle_settings(panel, params, *, preview_script=None):
     """渲染字幕设置并更新生成参数。"""
     with panel:
         with st.container(border=True):
@@ -6579,12 +7303,37 @@ def _render_subtitle_settings(panel, params):
                 disabled=subtitle_settings_disabled,
                 help="先把标点统一成句号，再按适合停顿的位置拆短句；只影响字幕，不改口播文案。",
             )
-            if params.short_voiceover_subtitles and params.video_script:
-                with st.expander("短字幕预览", expanded=False):
-                    st.code(
-                        subtitle.format_short_voiceover_subtitles(params.video_script),
-                        language="text",
-                    )
+
+            uploaded_font = st.file_uploader(
+                "添加字幕字体",
+                type=["ttf", "ttc"],
+                key="subtitle_font_uploader",
+                disabled=subtitle_settings_disabled,
+                help="支持 TTF、TTC，单个文件不超过 100 MB。字体只保存在本机。",
+            )
+            if uploaded_font is not None:
+                upload_digest = hashlib.sha256(uploaded_font.getvalue()).hexdigest()
+                if st.session_state.get("subtitle_font_upload_digest") != upload_digest:
+                    try:
+                        saved_font = font_library.save_uploaded_font(
+                            uploaded_font, font_dir
+                        )
+                    except ValueError as exc:
+                        st.session_state["subtitle_font_upload_error"] = str(exc)
+                        st.session_state.pop("subtitle_font_upload_notice", None)
+                    else:
+                        get_all_fonts.clear()
+                        _set_stable_widget_value("font_name_select", saved_font.name)
+                        st.session_state["subtitle_font_upload_digest"] = upload_digest
+                        st.session_state["subtitle_font_upload_notice"] = (
+                            f"已添加并选中：{font_library.font_display_name(saved_font.name)}"
+                        )
+                        st.session_state.pop("subtitle_font_upload_error", None)
+            if st.session_state.get("subtitle_font_upload_error"):
+                st.warning(st.session_state["subtitle_font_upload_error"])
+            elif st.session_state.get("subtitle_font_upload_notice"):
+                st.success(st.session_state["subtitle_font_upload_notice"])
+
             font_names = get_all_fonts()
             saved_font_name = config.ui.get(
                 "font_name", DEFAULT_SUBTITLE_SETTINGS["font_name"]
@@ -6597,6 +7346,7 @@ def _render_subtitle_settings(panel, params):
                 options=font_names,
                 default_value=font_names[saved_font_name_index] if font_names else "",
                 key="font_name_select",
+                format_func=font_library.font_display_name,
                 disabled=subtitle_settings_disabled,
             )
             _set_runtime_config("ui", "font_name", params.font_name)
@@ -6632,24 +7382,32 @@ def _render_subtitle_settings(panel, params):
                 saved_custom_position = config.ui.get(
                     "custom_position", DEFAULT_SUBTITLE_SETTINGS["custom_position"]
                 )
-                st.session_state.setdefault(
-                    "custom_position_input", str(saved_custom_position)
+                try:
+                    normalized_custom_position = min(
+                        100.0,
+                        max(
+                            0.0,
+                            float(
+                                st.session_state.get(
+                                    "custom_position_input", saved_custom_position
+                                )
+                            ),
+                        ),
+                    )
+                except (TypeError, ValueError):
+                    normalized_custom_position = float(saved_custom_position)
+                st.session_state["custom_position_input"] = (
+                    normalized_custom_position
                 )
-                custom_position = st.text_input(
-                    tr("Custom Position (% from top)"),
+                params.custom_position = st.slider(
+                    "字幕垂直位置（0 顶部 · 50 居中 · 100 底部）",
+                    min_value=0.0,
+                    max_value=100.0,
+                    step=1.0,
                     key="custom_position_input",
                     disabled=subtitle_settings_disabled,
                 )
-                try:
-                    params.custom_position = float(custom_position)
-                    if params.custom_position < 0 or params.custom_position > 100:
-                        st.error(tr("Please enter a value between 0 and 100"))
-                    else:
-                        _set_runtime_config(
-                            "ui", "custom_position", params.custom_position
-                        )
-                except ValueError:
-                    st.error(tr("Please enter a valid number"))
+                _set_runtime_config("ui", "custom_position", params.custom_position)
 
             # 非中文语言的颜色标签通常比中文更长。为颜色选择器保留适当宽度，
             # 避免标签换行，同时仍给字号滑块保留足够的可操作空间。
@@ -6801,8 +7559,14 @@ def _render_subtitle_settings(panel, params):
                 # 不阻止生成。用户可以根据实际视觉需求决定是否继续。
                 st.warning(tr("Subtitle Colors Are Indistinguishable"))
 
-            subtitle_preview_text = params.video_script or params.video_subject
-            selected_font_path = os.path.join(font_dir, params.font_name)
+            subtitle_preview_text = (
+                str(preview_script or "")
+                if preview_script is not None
+                else (params.video_script or params.video_subject)
+            )
+            selected_font_path = font_library.resolve_font_path(
+                params.font_name, font_dir
+            )
             if (
                 params.subtitle_enabled
                 and subtitle_preview_text
@@ -6811,6 +7575,104 @@ def _render_subtitle_settings(panel, params):
                 )
             ):
                 st.warning(tr("Subtitle Font Does Not Support Text"))
+
+            if params.subtitle_enabled:
+                preview_text_mode = stable_selectbox(
+                    "预览文案",
+                    options=["first_caption", "custom"],
+                    default_value="first_caption",
+                    key="subtitle_preview_text_mode",
+                    format_func=lambda value: {
+                        "first_caption": "第一条字幕",
+                        "custom": "自定义预览文字",
+                    }[value],
+                )
+                if preview_text_mode == "custom":
+                    st.session_state.setdefault(
+                        "subtitle_preview_custom_text", "字幕效果预览"
+                    )
+                    preview_source_text = st.text_input(
+                        "自定义预览文字",
+                        key="subtitle_preview_custom_text",
+                        max_chars=60,
+                    )
+                else:
+                    preview_source_text = preview_service.preview_caption_text(
+                        subtitle_preview_text,
+                        params.video_subject,
+                        max_length=18,
+                    ) or "字幕效果预览"
+
+                if params.short_voiceover_subtitles:
+                    formatted_preview = subtitle.format_short_voiceover_subtitles(
+                        preview_source_text
+                    )
+                    preview_source_text = next(
+                        (
+                            line.strip()
+                            for line in formatted_preview.splitlines()
+                            if line.strip()
+                        ),
+                        preview_source_text,
+                    )
+
+                preview_signature = (
+                    preview_service.subtitle_style_preview_signature(
+                        params, preview_source_text
+                    )
+                )
+
+                refresh_preview = st.button(
+                    "更新字幕预览",
+                    key="refresh_subtitle_preview_button",
+                    icon=":material/refresh:",
+                    use_container_width=True,
+                )
+                try:
+                    current_preview_image = (
+                        preview_service.render_subtitle_style_preview(
+                            params=params,
+                            subtitle_text=preview_source_text,
+                            font_path=selected_font_path,
+                        )
+                    )
+                except Exception as exc:
+                    logger.warning(f"subtitle style preview failed: {exc}")
+                    st.warning("字幕效果预览暂时无法生成，请检查字体文件。")
+                else:
+                    if refresh_preview:
+                        st.session_state["subtitle_preview_applied"] = True
+                        st.session_state["subtitle_preview_signature"] = (
+                            preview_signature
+                        )
+                        st.session_state["subtitle_preview_image"] = (
+                            current_preview_image
+                        )
+                    applied_signature = st.session_state.get(
+                        "subtitle_preview_signature"
+                    )
+                    preview_is_current = applied_signature == preview_signature
+                    if st.session_state.get("subtitle_preview_applied") and preview_is_current:
+                        st.success("预览已更新 · 当前字幕设置将用于成片。")
+                    elif st.session_state.get("subtitle_preview_applied"):
+                        st.info("字幕设置已变化，请点击“更新字幕预览”确认新效果。")
+                    else:
+                        st.caption("调整设置后点击“更新字幕预览”确认效果；生成视频会使用当前设置。")
+
+                    displayed_preview = (
+                        st.session_state.get("subtitle_preview_image")
+                        if preview_is_current
+                        else current_preview_image
+                    )
+                    with st.expander("字幕效果预览", expanded=True):
+                        st.caption(
+                            "规则：这里只显示一条样例字幕；短字幕最多 9 个汉字，画面最多显示两行，超出内容会以省略号提示。"
+                        )
+                        st.image(
+                            displayed_preview,
+                            caption="字幕效果预览",
+                            use_container_width=False,
+                        )
 
             if st.button(
                 tr("Restore Default Subtitle Settings"),
@@ -6874,6 +7736,20 @@ def _render_preview_cards():
         )
 
 
+def _render_local_effect_preview():
+    preview_state = st.session_state.get("local_effect_preview")
+    if not preview_state or not preview_state.get("image_bytes"):
+        return
+
+    source_name = str(preview_state.get("source_name") or "本地素材")
+    with st.expander(f"首帧预览 · 本地素材 · {source_name}", expanded=True):
+        st.image(
+            preview_state["image_bytes"],
+            caption=f"当前画面与字幕效果 · {source_name}",
+            use_container_width=False,
+        )
+
+
 def _preview_card_class(orientation):
     orientation = str(orientation or "").strip().lower()
     if orientation == "square":
@@ -6885,6 +7761,133 @@ def _preview_card_class(orientation):
 
 def _complete_video_script_signature(script):
     return hashlib.sha1(str(script or "").encode("utf-8")).hexdigest()
+
+
+def _complete_workflow_script_signature(script):
+    return st.session_state.get(
+        "complete_video_authoritative_script_signature"
+    ) or _complete_video_script_signature(script)
+
+
+def _uploaded_file_bytes(upload):
+    if hasattr(upload, "content"):
+        return bytes(upload.content)
+    if hasattr(upload, "getvalue"):
+        return bytes(upload.getvalue())
+    position = None
+    try:
+        position = upload.tell()
+        upload.seek(0)
+    except (AttributeError, OSError):
+        pass
+    try:
+        return bytes(upload.read())
+    finally:
+        if position is not None:
+            upload.seek(position)
+
+
+def _serialize_script_segments(segments):
+    return [
+        {"index": item.index, "title": item.title, "text": item.text}
+        for item in segments
+    ]
+
+
+def _segments_from_state(key="complete_video_explicit_segments"):
+    values = st.session_state.get(key, []) or []
+    try:
+        return tuple(
+            segmented_script.ScriptSegment(
+                index=int(item["index"]),
+                title=str(item.get("title") or ""),
+                text=str(item["text"]),
+            )
+            for item in values
+        )
+    except (KeyError, TypeError, ValueError):
+        return ()
+
+
+def _material_input_signature(files, segments):
+    digest = hashlib.sha256()
+    for segment in segments:
+        digest.update(f"{segment.index}\0{segment.title}\0{segment.text}\0".encode("utf-8"))
+    for upload in files or []:
+        digest.update(str(getattr(upload, "name", "material")).encode("utf-8"))
+        digest.update(hashlib.sha256(_uploaded_file_bytes(upload)).digest())
+    return digest.hexdigest()
+
+
+def _run_local_visual_matching(
+    files,
+    segments,
+    progress=None,
+    match_progress=None,
+):
+    ordered = material_upload.sort_uploads_by_filename_number(files or [])
+    cache_root = Path(utils.storage_dir("cache", create=True)) / "local-vision"
+    staging_root = Path(utils.storage_dir("temp", create=True))
+    staging_dir = staging_root / f"visual-match-{uuid4().hex}"
+    staging_dir.mkdir(parents=True)
+    try:
+        paths = []
+        for index, upload in enumerate(ordered, start=1):
+            safe_name = material_upload.sanitize_material_filename(
+                str(getattr(upload, "name", f"material-{index}"))
+            )
+            stage_path = staging_dir / safe_name
+            stage_path.write_bytes(_uploaded_file_bytes(upload))
+            paths.append(stage_path)
+
+        def report(event):
+            if event.stage == "analysis" and progress:
+                progress(
+                    event.current,
+                    event.total,
+                    event.filename,
+                    event.cache_hit,
+                )
+            elif event.stage == "matching" and match_progress:
+                match_progress(event.current, event.total)
+
+        result = material_matching_workflow.match_persisted_materials(
+            paths,
+            segments,
+            cache_root=cache_root,
+            progress=report,
+        )
+        return result, result.name_by_id
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+
+def _apply_explicit_matching_params(
+    params,
+    *,
+    segment_key="complete_video_explicit_segments",
+    match_key="complete_video_material_matches",
+    strategy_key="complete_video_material_match_strategy",
+):
+    segments = _segments_from_state(segment_key)
+    if not segments:
+        return
+    params.script_segments = [
+        ScriptSegmentParams(index=item.index, title=item.title, text=item.text)
+        for item in segments
+    ]
+    params.video_script = "\n\n".join(item.text for item in segments)
+    params.video_subject = params.video_script[:40]
+    params.material_matches = [
+        MaterialMatchParams.model_validate(item)
+        for item in (st.session_state.get(match_key, []) or [])
+    ]
+    params.material_match_strategy = st.session_state.get(
+        strategy_key, "filename_order"
+    )
+    params.match_materials_to_script = True
+    params.audio_timing_recognition_enabled = True
+    params.video_concat_mode = VideoConcatMode.sequential
 
 
 def _is_complete_video_step_ready(step_name, script_signature=None):
@@ -6919,6 +7922,10 @@ def _reset_complete_video_workflow_for_script(script):
     st.session_state.pop("complete_video_script_segment_count", None)
     st.session_state.pop("complete_video_script_segment_mode", None)
     st.session_state.pop("complete_video_storyboard_rows", None)
+    st.session_state.pop("complete_video_explicit_segments", None)
+    st.session_state.pop("complete_video_material_matches", None)
+    st.session_state.pop("complete_video_material_match_rows", None)
+    st.session_state.pop("complete_video_material_match_signature", None)
     return script_signature
 
 
@@ -6926,7 +7933,7 @@ def _get_complete_video_workflow_issues(
     params, mode, uploaded_files, uploaded_audio_file, voice_mode
 ):
     script = str(params.video_script or "").strip()
-    script_signature = _complete_video_script_signature(script)
+    script_signature = _complete_workflow_script_signature(script)
     issues = []
     if not script:
         issues.append("填写口播文案")
@@ -6941,6 +7948,15 @@ def _get_complete_video_workflow_issues(
     if mode == "upload":
         if not has_uploaded_materials:
             issues.append("上传编号图片或视频素材")
+        explicit_segments = _segments_from_state()
+        if explicit_segments:
+            current_material_count = len(uploaded_files or [])
+            if current_material_count != len(explicit_segments):
+                issues.append("让口播段数与素材数一致")
+            elif not _is_complete_video_step_ready(
+                "complete_video_materials_matched", script_signature
+            ):
+                issues.append("确认本地素材对应关系")
     elif not _is_complete_video_step_ready(
         "complete_video_materials_matched", script_signature
     ):
@@ -6979,17 +7995,62 @@ def _split_batch_voiceover_scripts(raw_text):
     return chunks
 
 
-def _render_effect_preview_controls(params):
+def _render_effect_preview_controls(params, mode, uploaded_files):
+    persisted_materials = st.session_state.get("local_video_materials", [])
+    has_local_materials = bool(uploaded_files or persisted_materials)
+    preview_strategy = preview_service.select_first_frame_preview_strategy(
+        mode=mode,
+        video_source=params.video_source,
+        has_local_materials=has_local_materials,
+    )
     preview_button = st.button(
-        "预览效果图",
+        "生成首帧预览",
         use_container_width=True,
         type="secondary",
         key="preview_effect_frames_button",
         icon=":material/image_search:",
     )
     if preview_button:
-        if params.video_source != "pexels":
-            st.warning("效果预览第一版先支持 Pexels 素材源")
+        if preview_strategy == "local":
+            subtitle_text = preview_service.preview_caption_text(
+                params.video_script,
+                params.video_subject,
+                max_length=34,
+            )
+            if params.short_voiceover_subtitles and subtitle_text:
+                formatted_preview = subtitle.format_short_voiceover_subtitles(
+                    subtitle_text
+                )
+                subtitle_text = next(
+                    (
+                        line.strip()
+                        for line in formatted_preview.splitlines()
+                        if line.strip()
+                    ),
+                    subtitle_text,
+                )
+            selected_font_path = os.path.join(font_dir, params.font_name)
+            try:
+                preview_result = preview_service.render_local_first_frame_preview(
+                    uploaded_files=uploaded_files,
+                    persisted_materials=persisted_materials,
+                    params=params,
+                    subtitle_text=subtitle_text,
+                    font_path=selected_font_path,
+                )
+            except Exception as exc:
+                logger.warning(f"local first-frame preview failed: {exc}")
+                st.error(f"本地素材首帧预览失败：{exc}")
+            else:
+                if preview_result:
+                    st.session_state["local_effect_preview"] = preview_result
+                    st.session_state.pop("pexels_effect_preview", None)
+                    _mark_complete_video_step_ready(
+                        "complete_video_preview_ready",
+                        _complete_workflow_script_signature(params.video_script),
+                    )
+                else:
+                    st.warning("请先上传至少一张图片或一个视频素材")
         else:
             api_key = _effective_first_material_api_key("pexels_api_keys")
             if not api_key:
@@ -7006,12 +8067,20 @@ def _render_effect_preview_controls(params):
                     orientation = _get_pexels_material_orientation(params)
                     with st.spinner("正在生成效果预览"):
                         try:
-                            cards = preview_service.fetch_pexels_preview_items(
-                                query,
-                                api_key=api_key,
-                                orientation=orientation,
-                                limit=PREVIEW_FRAME_COUNT,
-                            )
+                            if preview_strategy == "pexels_image":
+                                cards = preview_service.fetch_pexels_image_preview_items(
+                                    query,
+                                    api_key=api_key,
+                                    orientation=orientation,
+                                    limit=PREVIEW_FRAME_COUNT,
+                                )
+                            else:
+                                cards = preview_service.fetch_pexels_preview_items(
+                                    query,
+                                    api_key=api_key,
+                                    orientation=orientation,
+                                    limit=PREVIEW_FRAME_COUNT,
+                                )
                         except Exception as exc:
                             logger.warning(f"Pexels effect preview failed: {exc}")
                             st.error(f"效果预览失败：{exc}")
@@ -7026,6 +8095,42 @@ def _render_effect_preview_controls(params):
                                 "cards": cards,
                             }
                             if cards:
+                                subtitle_text = preview_service.preview_caption_text(
+                                    params.video_script,
+                                    params.video_subject,
+                                    max_length=34,
+                                )
+                                if params.short_voiceover_subtitles and subtitle_text:
+                                    formatted_preview = (
+                                        subtitle.format_short_voiceover_subtitles(
+                                            subtitle_text
+                                        )
+                                    )
+                                    subtitle_text = next(
+                                        (
+                                            line.strip()
+                                            for line in formatted_preview.splitlines()
+                                            if line.strip()
+                                        ),
+                                        subtitle_text,
+                                    )
+                                selected_font_path = font_library.resolve_font_path(
+                                    params.font_name, font_dir
+                                )
+                                try:
+                                    st.session_state["local_effect_preview"] = (
+                                        preview_service.render_remote_first_frame_preview(
+                                            image_url=cards[0]["image_url"],
+                                            source_name=f"Pexels · {cards[0].get('creator') or '素材'}",
+                                            params=params,
+                                            subtitle_text=subtitle_text,
+                                            font_path=selected_font_path,
+                                        )
+                                    )
+                                except Exception as exc:
+                                    logger.warning(
+                                        f"Pexels final-style first-frame preview failed: {exc}"
+                                    )
                                 _mark_complete_video_step_ready(
                                     "complete_video_preview_ready",
                                     _complete_video_script_signature(
@@ -7035,6 +8140,7 @@ def _render_effect_preview_controls(params):
                             if not cards:
                                 st.warning("没有找到可预览的 Pexels 画面")
 
+    _render_local_effect_preview()
     _render_preview_cards()
 
 
@@ -7192,72 +8298,174 @@ def _render_voiceover_estimate_hint(script: str):
 def _render_voiceover_script_workspace(params):
     with st.container(border=True, key="complete_video_voiceover_script_box"):
         st.write("口播文案")
+        voiceover_document = st.file_uploader(
+            "上传口播 TXT（可选）",
+            type=["txt"],
+            key="complete_video_script_file",
+            help="上传后会自动读取到下方口播框，仍可继续编辑；支持 UTF-8 和常见中文 GBK/GB18030 编码。",
+        )
+        imported_voiceover_notice = ""
+        if voiceover_document is not None:
+            voiceover_payload = _uploaded_file_bytes(voiceover_document)
+            voiceover_digest = hashlib.sha256(voiceover_payload).hexdigest()
+            if (
+                st.session_state.get("complete_video_script_file_digest")
+                != voiceover_digest
+            ):
+                try:
+                    imported_voiceover = segmented_script.read_segmented_document(
+                        voiceover_document.name, voiceover_payload
+                    ).strip()
+                except (OSError, ValueError) as exc:
+                    st.error(f"口播 TXT 读取失败：{exc}")
+                else:
+                    st.session_state["video_script"] = imported_voiceover
+                    st.session_state["complete_video_script_file_digest"] = (
+                        voiceover_digest
+                    )
+                    imported_voiceover_notice = (
+                        f"已读取 {voiceover_document.name}，可在下方继续修改。"
+                    )
+        input_mode = st.radio(
+            "分段方式",
+            options=["explicit", "automatic"],
+            format_func={
+                "explicit": "使用我已经分好的镜头（推荐）",
+                "automatic": "按规则自动拆分",
+            }.get,
+            horizontal=True,
+            key="complete_video_segment_input_mode",
+        )
+        segment_document = None
+        if input_mode == "explicit":
+            segment_document = st.file_uploader(
+                "上传分段文档（可选）",
+                type=["txt", "md", "docx"],
+                key="complete_video_segment_document",
+                help=(
+                    "可按连续数字自动识别分镜，例如“1、2、3”、“分镜01、镜头02”，"
+                    "不限制数字前的文字；原有的“### 镜头N｜标题”和“【镜头01】”"
+                    "格式也继续支持。这里只做本地解析，不调用大语言模型。"
+                ),
+            )
         params.video_script = st.text_area(
-            "把你的口播文案粘贴到这里",
-            help="这里是完整成片的主输入，不再需要填写视频主题或视频关键词。",
+            "把口播文案或已分段内容粘贴到这里",
+            help="已分段模式会严格使用镜头标题和口播文本，不会让模型重新分段。",
             height=260,
             key="video_script",
         ).strip()
-        _render_voiceover_estimate_hint(params.video_script)
-        script_signature = _reset_complete_video_workflow_for_script(
-            params.video_script
+        if imported_voiceover_notice:
+            st.success(imported_voiceover_notice)
+        source_text = params.video_script
+        if segment_document is not None:
+            try:
+                source_text = segmented_script.read_segmented_document(
+                    segment_document.name,
+                    _uploaded_file_bytes(segment_document),
+                )
+            except (OSError, ValueError) as exc:
+                st.error(f"分段文档读取失败：{exc}")
+                source_text = ""
+        if segment_document is None:
+            _render_voiceover_estimate_hint(params.video_script)
+        else:
+            _render_voiceover_estimate_hint(source_text)
+        script_signature = _reset_complete_video_workflow_for_script(source_text)
+        st.session_state["complete_video_authoritative_script_signature"] = (
+            script_signature
         )
-        params.video_subject = params.video_script[:40] if params.video_script else ""
+        params.video_subject = source_text[:40] if source_text else ""
 
         st.caption("字幕、素材匹配、配音和预览都会以这份口播文案为主线。")
-        selected_match_mode = _render_material_match_mode_select(
-            "script_material_match_mode_select",
-            label="素材分段规则",
-        )
+        selected_match_mode = None
         shot_count = None
-        if selected_match_mode == "approx_45":
-            shot_count = _render_material_shot_count_input()
+        if input_mode == "automatic":
+            selected_match_mode = _render_material_match_mode_select(
+                "script_material_match_mode_select",
+                label="素材分段规则",
+            )
+            if selected_match_mode == "approx_45":
+                shot_count = _render_material_shot_count_input()
         analyze_button = st.button(
-            "识别文案",
+            "识别我的分段" if input_mode == "explicit" else "识别文案",
             key="analyze_voiceover_script_button",
             type="primary",
             use_container_width=True,
-            disabled=not bool(params.video_script) or not selected_match_mode,
+            disabled=not bool(source_text) or (
+                input_mode == "automatic" and not selected_match_mode
+            ),
         )
+        # Automatic-mode guard remains equivalent to:
+        # disabled=not bool(params.video_script) or not selected_match_mode
         if analyze_button:
-            segments = material_plan.split_script_for_materials(
-                params.video_script,
-                mode=selected_match_mode,
-                shot_count=shot_count,
-            )
-            st.session_state["complete_video_script_segment_count"] = len(segments)
-            st.session_state["complete_video_script_segment_mode"] = selected_match_mode
-            st.session_state["complete_video_storyboard_rows"] = (
-                _segments_to_storyboard_rows(segments)
-            )
-            _mark_complete_video_step_ready(
-                "complete_video_script_analyzed", script_signature
-            )
-            st.session_state.pop("complete_video_materials_matched", None)
-            st.session_state.pop("complete_video_audio_checked", None)
-            st.session_state.pop("complete_video_preview_ready", None)
+            try:
+                if input_mode == "explicit":
+                    explicit_segments = segmented_script.parse_segmented_text(source_text)
+                    segments = material_plan.from_script_segments(explicit_segments)
+                    st.session_state["complete_video_explicit_segments"] = (
+                        _serialize_script_segments(explicit_segments)
+                    )
+                    segment_mode = "explicit"
+                else:
+                    segments = material_plan.split_script_for_materials(
+                        source_text,
+                        mode=selected_match_mode,
+                        shot_count=shot_count,
+                    )
+                    if shot_count is not None and len(segments) != shot_count:
+                        raise ValueError(
+                            f"当前文案只能形成 {len(segments)} 个非空分镜，"
+                            f"不能生成请求的 {shot_count} 个分镜"
+                        )
+                    st.session_state["complete_video_explicit_segments"] = (
+                        _serialize_script_segments(segments)
+                    )
+                    segment_mode = selected_match_mode
+                st.session_state["complete_video_script_segment_count"] = len(segments)
+                st.session_state["complete_video_script_segment_mode"] = segment_mode
+                st.session_state["complete_video_storyboard_rows"] = (
+                    _segments_to_storyboard_rows(segments)
+                )
+                _mark_complete_video_step_ready(
+                    "complete_video_script_analyzed", script_signature
+                )
+                st.session_state.pop("complete_video_materials_matched", None)
+                st.session_state.pop("complete_video_audio_checked", None)
+                st.session_state.pop("complete_video_preview_ready", None)
+            except ValueError as exc:
+                st.error(f"分段格式无法识别：{exc}")
         if _is_complete_video_step_ready(
             "complete_video_script_analyzed", script_signature
         ):
             segment_mode = st.session_state.get(
                 "complete_video_script_segment_mode", selected_match_mode
             )
-            segment_mode_label = MATERIAL_MATCH_MODE_LABELS.get(segment_mode, "未选择规则")
+            segment_mode_label = (
+                "使用你的分段（未调用大语言模型）"
+                if segment_mode == "explicit"
+                else MATERIAL_MATCH_MODE_LABELS.get(segment_mode, "未选择规则")
+            )
             st.success(
                 f"文案已识别：按“{segment_mode_label}”规则，预计需要 {st.session_state.get('complete_video_script_segment_count', 0)} 个画面素材片段。"
             )
             _render_storyboard_rows(
                 st.session_state.get("complete_video_storyboard_rows", [])
             )
-        elif params.video_script:
+        elif source_text:
             st.info("请先点击“识别文案”，再进入素材匹配。")
+
+        _apply_explicit_matching_params(params)
 
 
 def _render_local_material_preview(uploaded_files):
     files = list(uploaded_files or [])
     if not files and st.session_state.get("local_video_materials"):
-        st.info("当前会复用上一次已保存的本地素材。")
-        return
+        files = [
+            Path(str(entry.get("url") or ""))
+            for entry in st.session_state.get("local_video_materials", [])
+            if str(entry.get("url") or "").strip()
+            and os.path.isfile(str(entry.get("url") or ""))
+        ]
     if not files:
         st.info("上传素材后，这里会按文件名中的序号显示首批素材顺序。")
         return
@@ -7272,13 +8480,240 @@ def _render_local_material_preview(uploaded_files):
         for index, file in enumerate(ordered_files[:12], start=1):
             suffix = Path(getattr(file, "name", "")).suffix.lower()
             with columns[(index - 1) % len(columns)]:
-                st.caption(f"{index}. {getattr(file, 'name', 'material')}")
+                material_caption = f"{index}. {getattr(file, 'name', 'material')}"
                 if suffix in {".jpg", ".jpeg", ".png"}:
-                    st.image(file, use_container_width=True)
+                    st.image(
+                        file,
+                        caption=material_caption,
+                        use_container_width=True,
+                    )
                 else:
+                    st.caption(material_caption)
                     st.video(file)
         if len(ordered_files) > 12:
             st.caption(f"还有 {len(ordered_files) - 12} 个素材会继续按序号使用。")
+
+
+def _render_local_visual_matching(params, uploaded_files):
+    segments = _segments_from_state()
+    if not segments:
+        st.info("如需画面语义匹配，请先在第 1 步识别你已经分好的镜头。")
+        return
+    files = list(uploaded_files or [])
+    signature = _material_input_signature(files, segments)
+    previous_signature = st.session_state.get("complete_video_material_match_signature")
+    if previous_signature and previous_signature != signature:
+        st.session_state.pop("complete_video_material_matches", None)
+        st.session_state.pop("complete_video_material_match_rows", None)
+        st.session_state.pop("complete_video_materials_matched", None)
+
+    segment_count = len(segments)
+    material_count = len(files)
+    pool = material_plan.summarize_material_pool(segment_count, material_count)
+    count_columns = st.columns(4)
+    count_columns[0].metric("实际分镜数", pool.segment_count)
+    count_columns[1].metric("已上传素材数", pool.material_count)
+    count_columns[2].metric("已选用素材数", pool.selected_count)
+    count_columns[3].metric("未使用素材数", pool.unused_count)
+    if not pool.ready:
+        st.warning(f"素材不足：当前还缺少 {pool.missing_count} 份素材，暂不能分析或生成。")
+        st.button(
+            "分析并匹配画面",
+            key="analyze_and_match_local_materials_button",
+            disabled=True,
+            use_container_width=True,
+        )
+        return
+    st.success(
+        f"素材数量可用：{segment_count} 个口播段，将从 {material_count} 个素材中选用 {segment_count} 个。"
+    )
+    strategy = st.radio(
+        "画面对应方式",
+        options=["local_vision", "filename_order"],
+        format_func={
+            "local_vision": "本地多模态模型分析画面并匹配",
+            "filename_order": "直接按文件名序号对应（不调用模型）",
+        }.get,
+        horizontal=True,
+        key="complete_video_material_match_strategy",
+    )
+    if strategy == "filename_order":
+        if st.button(
+            "确认按文件名顺序",
+            key="confirm_filename_material_order_button",
+            type="primary",
+            use_container_width=True,
+        ):
+            st.session_state["complete_video_material_matches"] = []
+            ordered_files = material_upload.sort_uploads_by_filename_number(files)
+            st.session_state["complete_video_material_match_rows"] = [
+                {
+                    "镜头": segment.index,
+                    "标题": segment.title,
+                    "素材": getattr(file, "name", "material"),
+                    "置信度": "手动顺序",
+                    "原因": "按文件名序号",
+                }
+                for segment, file in zip(
+                    segments,
+                    ordered_files,
+                )
+            ]
+            st.session_state["complete_video_unused_materials"] = [
+                getattr(file, "name", "material")
+                for file in ordered_files[segment_count:]
+            ]
+            st.session_state["complete_video_material_match_signature"] = signature
+            _mark_complete_video_step_ready(
+                "complete_video_materials_matched",
+                _complete_workflow_script_signature(params.video_script),
+            )
+    else:
+        settings = local_vision.configured_settings()
+        health = local_vision.check_local_vision(settings)
+        if not health.service_available:
+            st.warning("本地模型服务尚未启动。请启动 Ollama 后再检查。")
+        elif not health.model_present:
+            st.warning(f"本地缺少模型 {settings.model_name}，请先下载后再分析。")
+        else:
+            st.caption(f"本地模型已就绪：{settings.model_name}。素材不会上传到外部大语言模型。")
+        if st.button(
+            "分析并匹配画面",
+            key="analyze_and_match_local_materials_button",
+            type="primary",
+            use_container_width=True,
+            disabled=not (health.service_available and health.model_present),
+        ):
+            progress_bar = st.progress(0, text="准备分析本地素材")
+
+            def update_progress(current, total, filename, cache_hit):
+                label = "复用缓存" if cache_hit else "正在分析"
+                progress_bar.progress(
+                    int(current / max(1, total) * 90),
+                    text=f"{label} {current}/{total}：{filename}",
+                )
+
+            def update_match_progress(current, total):
+                progress_bar.progress(
+                    90 + int(current / max(1, total) * 9),
+                    text=f"正在匹配批次 {current}/{total}",
+                )
+
+            try:
+                result, names = _run_local_visual_matching(
+                    files,
+                    segments,
+                    progress=update_progress,
+                    match_progress=update_match_progress,
+                )
+            except Exception as exc:
+                logger.warning(f"local visual matching failed: {exc}")
+                st.error(f"画面分析失败：{exc}")
+            else:
+                matches = result.matches
+                serialized = [
+                    {
+                        "segment_index": item.segment_index,
+                        "material_id": item.material_id,
+                        "confidence": item.confidence,
+                        "reason": item.reason,
+                        "source": item.source,
+                    }
+                    for item in matches
+                ]
+                rows = [
+                    {
+                        "镜头": item.segment_index,
+                        "标题": segments[item.segment_index - 1].title,
+                        "素材": names.get(item.material_id, item.material_id[:10]),
+                        "置信度": f"{item.confidence:.0%}",
+                        "来源": item.source,
+                        "原因": item.reason,
+                    }
+                    for item in matches
+                ]
+                st.session_state["complete_video_material_matches"] = serialized
+                st.session_state["complete_video_material_match_rows"] = rows
+                st.session_state["complete_video_material_match_names"] = names
+                st.session_state["complete_video_unused_materials"] = [
+                    names.get(material_id, material_id[:10])
+                    for material_id in result.unused_material_ids
+                ]
+                st.session_state["complete_video_material_match_signature"] = signature
+                _mark_complete_video_step_ready(
+                    "complete_video_materials_matched",
+                    _complete_workflow_script_signature(params.video_script),
+                )
+                progress_bar.progress(100, text="分析和匹配完成")
+
+    rows = st.session_state.get("complete_video_material_match_rows", []) or []
+    if rows:
+        st.dataframe(rows, use_container_width=True, hide_index=True)
+        if strategy == "local_vision" and len(rows) > 1:
+            swap_cols = st.columns(3)
+            first = swap_cols[0].selectbox(
+                "交换镜头 A",
+                options=[item.index for item in segments],
+                key="material_match_swap_first",
+            )
+            second = swap_cols[1].selectbox(
+                "交换镜头 B",
+                options=[item.index for item in segments],
+                index=1,
+                key="material_match_swap_second",
+            )
+            if swap_cols[2].button(
+                "交换两个素材",
+                key="swap_local_material_matches_button",
+                use_container_width=True,
+            ):
+                current = tuple(
+                    material_matcher.MaterialMatch(**item)
+                    for item in st.session_state.get(
+                        "complete_video_material_matches", []
+                    )
+                )
+                swapped = material_matcher.swap_matches(current, first, second)
+                names = st.session_state.get(
+                    "complete_video_material_match_names", {}
+                )
+                st.session_state["complete_video_material_matches"] = [
+                    {
+                        "segment_index": item.segment_index,
+                        "material_id": item.material_id,
+                        "confidence": item.confidence,
+                        "reason": item.reason,
+                        "source": item.source,
+                    }
+                    for item in swapped
+                ]
+                st.session_state["complete_video_material_match_rows"] = [
+                    {
+                        "镜头": item.segment_index,
+                        "标题": segments[item.segment_index - 1].title,
+                        "素材": names.get(item.material_id, item.material_id[:10]),
+                        "置信度": f"{item.confidence:.0%}",
+                        "来源": item.source,
+                        "原因": item.reason,
+                    }
+                    for item in swapped
+                ]
+                st.rerun()
+        sources = [str(row.get("来源") or "") for row in rows]
+        summary_columns = st.columns(4)
+        summary_columns[0].metric("AI 第一候选", sources.count("ai_primary"))
+        summary_columns[1].metric("低置信度分配", sources.count("ai_secondary"))
+        summary_columns[2].metric("自动补齐", sources.count("automatic_fill"))
+        summary_columns[3].metric(
+            "待人工复核",
+            sources.count("ai_secondary") + sources.count("automatic_fill"),
+        )
+    unused = st.session_state.get("complete_video_unused_materials", []) or []
+    if unused:
+        with st.expander(f"未使用候选（{len(unused)}）", expanded=False):
+            for filename in unused:
+                st.caption(str(filename))
+    _apply_explicit_matching_params(params)
 
 
 def _render_mixed_local_material_uploader():
@@ -7300,7 +8735,7 @@ def _render_material_canvas_controls(params):
     with st.container(border=True, key="material_canvas_controls"):
         st.write("画面规则")
         st.caption("这些设置会统一作用到本次成片的素材画面，避免每段都重复配置。")
-        cols = st.columns(4)
+        cols = st.columns(5)
         with cols[0]:
             params.visual_background_mode = stable_selectbox(
                 "空白背景",
@@ -7343,38 +8778,30 @@ def _render_material_canvas_controls(params):
             )
             _set_runtime_config("ui", "image_motion_mode", params.image_motion_mode)
         with cols[3]:
+            params.image_zoom_strength = stable_selectbox(
+                "放大强度",
+                options=list(MATERIAL_IMAGE_ZOOM_STRENGTH_LABELS),
+                default_value=_saved_ui_choice(
+                    "image_zoom_strength",
+                    list(MATERIAL_IMAGE_ZOOM_STRENGTH_LABELS),
+                    "noticeable",
+                ),
+                key="image_zoom_strength_select",
+                format_func=MATERIAL_IMAGE_ZOOM_STRENGTH_LABELS.get,
+                disabled=params.image_motion_mode == "none",
+            )
+            _set_runtime_config("ui", "image_zoom_strength", params.image_zoom_strength)
+        with cols[4]:
             st.metric("默认素材备选", MATERIAL_CANDIDATES_PER_SEGMENT)
 
 def _render_material_canvas_controls_v2(params):
     with st.container(border=True, key="material_canvas_controls_v2"):
-        st.write("画面规则")
+        st.write("镜头节奏与运动")
         st.caption(
-            "先决定素材如何放进成片画框；留白背景和画面位置只在素材没有铺满画面时生效。"
+            "图片默认使用平滑推镜：按所选强度放大，缓慢启动并自然收住。"
         )
-        fit_modes = [
-            ("填满（居中裁剪）", VideoFitMode.cover.value),
-            ("完整显示（留边）", VideoFitMode.contain.value),
-        ]
-        fit_values = [value for _, value in fit_modes]
-        row_one = st.columns(2)
+        row_one = st.columns(4)
         with row_one[0]:
-            selected_fit_mode = stable_selectbox(
-                "画面填充方式",
-                options=fit_values,
-                default_value=_saved_ui_choice(
-                    "video_fit_mode",
-                    fit_values,
-                    VideoFitMode.cover.value,
-                ),
-                key="video_fit_mode_select",
-                format_func=lambda value: dict((v, label) for label, v in fit_modes)[
-                    value
-                ],
-                help="填满会裁掉边缘；完整显示会保留全图/全视频，空白处再按背景规则补齐。",
-            )
-            params.video_fit_mode = VideoFitMode(selected_fit_mode)
-            _set_runtime_config("ui", "video_fit_mode", params.video_fit_mode.value)
-        with row_one[1]:
             visual_timing_options = {
                 "auto": ("自动跟随口播段落", 10),
                 "fast_2": ("固定 2 秒快切", 2),
@@ -7400,25 +8827,7 @@ def _render_material_canvas_controls_v2(params):
                     visual_timing_mode
                 ][1]
             _set_runtime_config("ui", "video_clip_duration", params.video_clip_duration)
-
-        row_two = st.columns(3)
-        with row_two[0]:
-            params.visual_background_mode = stable_selectbox(
-                "留白背景",
-                options=list(MATERIAL_BACKGROUND_LABELS),
-                default_value=_saved_ui_choice(
-                    "visual_background_mode",
-                    list(MATERIAL_BACKGROUND_LABELS),
-                    "black",
-                ),
-                key="visual_background_mode_select",
-                format_func=MATERIAL_BACKGROUND_LABELS.get,
-                help="当素材没有铺满画面时，空白区域用黑色或模糊背景补齐。",
-            )
-            _set_runtime_config(
-                "ui", "visual_background_mode", params.visual_background_mode
-            )
-        with row_two[1]:
+        with row_one[1]:
             params.visual_position = stable_selectbox(
                 "主画面位置",
                 options=list(MATERIAL_POSITION_LABELS),
@@ -7431,7 +8840,7 @@ def _render_material_canvas_controls_v2(params):
                 format_func=MATERIAL_POSITION_LABELS.get,
             )
             _set_runtime_config("ui", "visual_position", params.visual_position)
-        with row_two[2]:
+        with row_one[2]:
             params.image_motion_mode = stable_selectbox(
                 "图片动效",
                 options=list(MATERIAL_IMAGE_MOTION_LABELS),
@@ -7444,11 +8853,130 @@ def _render_material_canvas_controls_v2(params):
                 format_func=MATERIAL_IMAGE_MOTION_LABELS.get,
             )
             _set_runtime_config("ui", "image_motion_mode", params.image_motion_mode)
+        with row_one[3]:
+            params.image_zoom_strength = stable_selectbox(
+                "放大强度",
+                options=list(MATERIAL_IMAGE_ZOOM_STRENGTH_LABELS),
+                default_value=_saved_ui_choice(
+                    "image_zoom_strength",
+                    list(MATERIAL_IMAGE_ZOOM_STRENGTH_LABELS),
+                    "noticeable",
+                ),
+                key="image_zoom_strength_select",
+                format_func=MATERIAL_IMAGE_ZOOM_STRENGTH_LABELS.get,
+                disabled=params.image_motion_mode == "none",
+                help="首帧保持 100%，镜头结束时平滑到所选比例。",
+            )
+            _set_runtime_config("ui", "image_zoom_strength", params.image_zoom_strength)
+
+
+def _selected_video_generation_mode(*, scope):
+    options = ["balanced", "compatibility"]
+    widget_key = localized_widget_key(
+        f"video_generation_mode_{scope}_select"
+    )
+    selected = st.session_state.get(widget_key)
+    if selected not in options:
+        selected = _saved_ui_choice(
+            "video_generation_mode", options, "balanced"
+        )
+    return selected
+
+
+def _render_video_generation_mode_control(params, *, scope):
+    labels = {
+        "balanced": tr("Balanced Acceleration (Recommended)"),
+        "compatibility": tr("Compatibility Mode"),
+    }
+    params.video_generation_mode = stable_selectbox(
+        tr("Video Generation Mode"),
+        options=list(labels),
+        default_value=_selected_video_generation_mode(scope=scope),
+        key=f"video_generation_mode_{scope}_select",
+        format_func=labels.get,
+        help=(
+            "均衡加速会优先使用更快的本地视频流水线，遇到不支持的素材或效果时会自动切换兼容模式。"
+        ),
+    )
+    _set_runtime_config(
+        "ui", "video_generation_mode", params.video_generation_mode
+    )
+
+
+def _render_export_video_aspect_control(params):
+    aspect_labels = {
+        VideoAspect.portrait.value: "竖屏 9:16",
+        VideoAspect.landscape.value: "横屏 16:9",
+        VideoAspect.square.value: "方形 1:1",
+    }
+    config_key = f"video_aspect_{params.video_source}"
+    selected = stable_selectbox(
+        "最终画面比例",
+        options=list(aspect_labels),
+        default_value=_saved_ui_choice(
+            config_key,
+            list(aspect_labels),
+            VideoAspect.portrait.value,
+        ),
+        key="video_aspect_export_select",
+        format_func=aspect_labels.get,
+        help="这里选择最终导出视频的画布比例；素材会按画面填充设置适配到该比例。",
+    )
+    params.video_aspect = VideoAspect(selected)
+    _set_runtime_config("ui", config_key, params.video_aspect.value)
+
+
+def _render_complete_video_canvas_controls(params):
+    with st.container(border=True, key="complete_video_canvas_controls"):
+        st.write("成片画布")
+        st.caption("这里的设置会同时用于字幕预览和最终导出。")
+        canvas_cols = st.columns(3)
+        with canvas_cols[0]:
+            _render_export_video_aspect_control(params)
+        with canvas_cols[1]:
+            fit_modes = [
+                ("铺满画面（轻微裁切）", VideoFitMode.cover.value),
+                ("完整显示（保留全图）", VideoFitMode.contain.value),
+            ]
+            fit_values = [value for _, value in fit_modes]
+            selected_fit_mode = stable_selectbox(
+                "画面填充方式",
+                options=fit_values,
+                default_value=_saved_ui_choice(
+                    "video_fit_mode",
+                    fit_values,
+                    VideoFitMode.cover.value,
+                ),
+                key="video_fit_mode_select",
+                format_func=lambda value: dict((v, label) for label, v in fit_modes)[
+                    value
+                ],
+                help="铺满画面会从边缘轻微裁切；完整显示会保留整张图片。",
+            )
+            params.video_fit_mode = VideoFitMode(selected_fit_mode)
+            _set_runtime_config("ui", "video_fit_mode", params.video_fit_mode.value)
+        with canvas_cols[2]:
+            params.visual_background_mode = stable_selectbox(
+                "留白背景",
+                options=list(MATERIAL_BACKGROUND_LABELS),
+                default_value=_saved_ui_choice(
+                    "visual_background_mode",
+                    list(MATERIAL_BACKGROUND_LABELS),
+                    "blur",
+                ),
+                key="visual_background_mode_select",
+                format_func=MATERIAL_BACKGROUND_LABELS.get,
+                help="选择完整显示时，建议使用模糊背景，避免出现生硬黑边。",
+            )
+            _set_runtime_config(
+                "ui", "visual_background_mode", params.visual_background_mode
+            )
 
 
 def _render_export_settings_controls(params):
     with st.container(border=True, key="complete_video_export_settings"):
         st.write("导出设置")
+        _render_video_generation_mode_control(params, scope="single")
         video_count_options = [1, 2, 3, 4, 5]
         params.video_count = stable_selectbox(
             "一次导出成片数",
@@ -7464,13 +8992,25 @@ def _render_export_settings_controls(params):
 
 
 def _render_material_segment_board(params, mode, segments, uploaded_files):
-    with st.container(border=True, key="material_segment_board"):
-        st.write("分段素材表")
+    if mode == "upload":
+        item_count = len(uploaded_files or [])
+    else:
+        item_count = len(segments or [])
+    with st.expander(f"分段素材表 · 共 {item_count} 项", expanded=False):
         if mode == "upload":
             files = material_upload.sort_uploads_by_filename_number(uploaded_files or [])
             if not files:
                 st.info("上传编号图片或视频后，这里会按序号显示素材使用顺序。")
                 return
+            row_limit_label = st.selectbox(
+                "显示数量",
+                options=["5条", "10条", "全部"],
+                index=0,
+                key="material_segment_row_limit",
+            )
+            row_limit = {"5条": 5, "10条": 10, "全部": len(files)}[
+                row_limit_label
+            ]
             rows = [
                 {
                     "序号": index,
@@ -7481,11 +9021,11 @@ def _render_material_segment_board(params, mode, segments, uploaded_files):
                         params.visual_position, "画面居中"
                     ),
                 }
-                for index, file in enumerate(files[:12], start=1)
+                for index, file in enumerate(files[:row_limit], start=1)
             ]
             st.dataframe(rows, use_container_width=True, hide_index=True)
-            if len(files) > 12:
-                st.caption(f"还有 {len(files) - 12} 个素材会继续按序号使用。")
+            if len(files) > row_limit:
+                st.caption(f"还有 {len(files) - row_limit} 个素材会继续按序号使用。")
             return
 
         if not segments:
@@ -7496,6 +9036,15 @@ def _render_material_segment_board(params, mode, segments, uploaded_files):
             "search": "Pexels 搜索",
             "mixed": "上传优先，不足再搜索",
         }.get(mode, "自动")
+        row_limit_label = st.selectbox(
+            "显示数量",
+            options=["5条", "10条", "全部"],
+            index=0,
+            key="material_segment_row_limit",
+        )
+        row_limit = {"5条": 5, "10条": 10, "全部": len(segments)}[
+            row_limit_label
+        ]
         rows = [
             {
                 "序号": segment.index,
@@ -7504,11 +9053,11 @@ def _render_material_segment_board(params, mode, segments, uploaded_files):
                 "当前素材": "默认自动匹配",
                 "操作": "不满意时展开替换",
             }
-            for segment in segments[:10]
+            for segment in segments[:row_limit]
         ]
         st.dataframe(rows, use_container_width=True, hide_index=True)
-        if len(segments) > 10:
-            st.caption(f"还有 {len(segments) - 10} 段会按同样规则自动匹配。")
+        if len(segments) > row_limit:
+            st.caption(f"还有 {len(segments) - row_limit} 段会按同样规则自动匹配。")
 
 
 def _render_material_segment_review(
@@ -7834,7 +9383,7 @@ def _render_material_planning_controls_v2(params, mode):
             with filter_cols[3]:
                 _render_pexels_material_orientation_select(params)
 
-        script_signature = _complete_video_script_signature(params.video_script)
+        script_signature = _complete_workflow_script_signature(params.video_script)
         script_ready = _is_complete_video_step_ready(
             "complete_video_script_analyzed", script_signature
         )
@@ -7986,13 +9535,16 @@ def _render_batch_voiceover_workspace_legacy(params):
         params.match_materials_to_script = True
         params.video_concat_mode = VideoConcatMode.sequential
         params.video_count = 1
-        if batch_asset_source == "pexels":
+        if params.video_source in {"pexels", "pexels_image"}:
             _render_pexels_material_orientation_select(params)
         _render_material_canvas_controls_v2(params)
         audio_cols = st.columns(2)
-        uploaded_audio_file, uploaded_bgm_file, voice_mode = _render_audio_settings(
-            audio_cols[0], params
-        )
+        (
+            uploaded_audio_file,
+            uploaded_bgm_file,
+            voice_mode,
+            _voice_catalog,
+        ) = _render_audio_settings(audio_cols[0], params)
         _render_subtitle_settings(audio_cols[1], params)
         if voice_mode == VOICE_MODE_UPLOAD:
             st.warning("批量口播暂不支持统一上传配音；请切回系统配音，或用单条精修逐条处理。")
@@ -8074,6 +9626,187 @@ def _batch_task_materials_key(index):
     return f"batch_task_{index}_materials"
 
 
+def _batch_task_shot_count_key(index):
+    return f"batch_task_{index}_shot_count"
+
+
+def _batch_task_voice_key(index):
+    return f"batch_task_{index}_voice_name"
+
+
+def _batch_task_segments_key(index):
+    return f"batch_task_{index}_explicit_segments"
+
+
+def _batch_task_matches_key(index):
+    return f"batch_task_{index}_material_matches"
+
+
+def _render_batch_local_matching(index, segments, uploaded_materials):
+    segment_key = _batch_task_segments_key(index)
+    match_key = _batch_task_matches_key(index)
+    strategy_key = f"batch_task_{index}_material_match_strategy"
+    signature_key = f"batch_task_{index}_material_match_signature"
+    rows_key = f"batch_task_{index}_material_match_rows"
+    unused_key = f"batch_task_{index}_unused_materials"
+    files = list(uploaded_materials or [])
+    pool = material_plan.summarize_material_pool(len(segments), len(files))
+    count_columns = st.columns(4)
+    count_columns[0].metric("实际分镜数", pool.segment_count)
+    count_columns[1].metric("已上传素材数", pool.material_count)
+    count_columns[2].metric("已选用素材数", pool.selected_count)
+    count_columns[3].metric("未使用素材数", pool.unused_count)
+    if not pool.ready:
+        st.warning(
+            f"任务 {index}：{len(segments)} 个口播段，当前 {len(files)} 个素材，"
+            f"还缺少 {pool.missing_count} 份。"
+        )
+        st.button(
+            "分析并匹配该任务画面",
+            key=f"batch_task_{index}_analyze_materials",
+            use_container_width=True,
+            disabled=True,
+        )
+        return False
+    signature = _material_input_signature(files, segments)
+    if st.session_state.get(signature_key) not in {None, signature}:
+        st.session_state.pop(match_key, None)
+        st.session_state.pop(rows_key, None)
+    strategy = st.radio(
+        "该任务画面对应方式",
+        options=["local_vision", "filename_order"],
+        format_func={
+            "local_vision": "本地模型分析匹配",
+            "filename_order": "按文件名序号",
+        }.get,
+        horizontal=True,
+        key=strategy_key,
+    )
+    confirmed = st.session_state.get(signature_key) == signature
+    if strategy == "filename_order":
+        if st.button(
+            "确认该任务文件顺序",
+            key=f"batch_task_{index}_confirm_filename_order",
+            use_container_width=True,
+        ):
+            st.session_state[match_key] = []
+            ordered_files = material_upload.sort_uploads_by_filename_number(files)
+            st.session_state[rows_key] = [
+                {
+                    "镜头": segment.index,
+                    "素材": getattr(file, "name", "material"),
+                    "原因": "按文件名序号",
+                }
+                for segment, file in zip(
+                    segments,
+                    ordered_files,
+                )
+            ]
+            st.session_state[unused_key] = [
+                getattr(file, "name", "material")
+                for file in ordered_files[len(segments) :]
+            ]
+            st.session_state[signature_key] = signature
+            confirmed = True
+    else:
+        settings = local_vision.configured_settings()
+        health = local_vision.check_local_vision(settings)
+        if not health.service_available or not health.model_present:
+            st.caption(f"本地模型未就绪：{health.error or health.guidance}")
+        if st.button(
+            "分析并匹配该任务画面",
+            key=f"batch_task_{index}_analyze_materials",
+            use_container_width=True,
+            disabled=not (health.service_available and health.model_present),
+        ):
+            progress = st.progress(0, text=f"任务 {index} 正在分析素材")
+            try:
+                result, names = _run_local_visual_matching(
+                    files,
+                    segments,
+                    progress=lambda current, total, filename, cache_hit: progress.progress(
+                        int(current / max(1, total) * 85),
+                        text=f"任务 {index} · {current}/{total} · {filename}",
+                    ),
+                    match_progress=lambda current, total: progress.progress(
+                        85 + int(current / max(1, total) * 14),
+                        text=f"任务 {index} · 匹配批次 {current}/{total}",
+                    ),
+                )
+            except Exception as exc:
+                logger.warning(f"batch task {index} local visual matching failed: {exc}")
+                st.error(
+                    f"任务 {index} 画面分析失败：{exc}。"
+                    "已完成的画面分析会保留，可直接重试，"
+                    "或切换为“按文件名序号”。"
+                )
+            else:
+                matches = result.matches
+                st.session_state[match_key] = [
+                    {
+                        "segment_index": item.segment_index,
+                        "material_id": item.material_id,
+                        "confidence": item.confidence,
+                        "reason": item.reason,
+                        "source": item.source,
+                    }
+                    for item in matches
+                ]
+                st.session_state[rows_key] = [
+                    {
+                        "镜头": item.segment_index,
+                        "素材": names.get(item.material_id, item.material_id[:10]),
+                        "置信度": f"{item.confidence:.0%}",
+                        "来源": item.source,
+                        "原因": item.reason,
+                    }
+                    for item in matches
+                ]
+                st.session_state[unused_key] = [
+                    names.get(material_id, material_id[:10])
+                    for material_id in result.unused_material_ids
+                ]
+                st.session_state[signature_key] = signature
+                progress.progress(100, text=f"任务 {index} 匹配完成")
+                confirmed = True
+    rows = st.session_state.get(rows_key, []) or []
+    if rows:
+        st.dataframe(rows, use_container_width=True, hide_index=True)
+        sources = [str(row.get("来源") or "") for row in rows]
+        summary_columns = st.columns(4)
+        summary_columns[0].metric("AI 第一候选", sources.count("ai_primary"))
+        summary_columns[1].metric("低置信度分配", sources.count("ai_secondary"))
+        summary_columns[2].metric("自动补齐", sources.count("automatic_fill"))
+        summary_columns[3].metric(
+            "待人工复核",
+            sources.count("ai_secondary") + sources.count("automatic_fill"),
+        )
+    unused = st.session_state.get(unused_key, []) or []
+    if unused:
+        with st.expander(f"未使用候选（{len(unused)}）", expanded=False):
+            for filename in unused:
+                st.caption(str(filename))
+    # Keep state keys explicit so every batch row remains isolated.
+    st.session_state[segment_key] = _serialize_script_segments(segments)
+    return confirmed
+
+
+def _resolve_batch_shot_count(
+    *, material_source, uploaded_material_count, requested_shot_count
+):
+    resolver = getattr(material_plan, "resolve_batch_shot_count", None)
+    if resolver is not None:
+        return resolver(
+            material_source=material_source,
+            uploaded_material_count=uploaded_material_count,
+            requested_shot_count=requested_shot_count,
+        )
+    count = int(requested_shot_count or 1)
+    if not 1 <= count <= 200:
+        raise ValueError("requested_shot_count must be between 1 and 200")
+    return count
+
+
 def _batch_queue_task_is_finished(entry):
     task_id = entry.get("task_id")
     if not task_id:
@@ -8085,9 +9818,49 @@ def _batch_queue_task_is_finished(entry):
         return False
 
     state = _normalize_task_state(task.get("state"))
-    return state in {const.TASK_STATE_COMPLETE, const.TASK_STATE_FAILED} or bool(
-        task.get("videos")
-    )
+    return state in {
+        const.TASK_STATE_COMPLETE,
+        const.TASK_STATE_FAILED,
+        const.TASK_STATE_PAUSED,
+        const.TASK_STATE_ALIGNMENT_REQUIRED,
+        const.TASK_STATE_GENERATION_BLOCKED,
+    } or bool(task.get("videos"))
+
+
+def _pause_batch_queue_entry(entry):
+    task_id = entry.get("task_id")
+    if not task_id:
+        return False
+    if entry.get("status") == "queued":
+        params = entry.get("params")
+        if params is None:
+            return False
+        task_artifacts.write_task_request(task_id, params)
+        sm.state.update_task(
+            task_id,
+            state=const.TASK_STATE_PAUSED,
+            progress=0,
+            video_subject=entry.get("label") or task_id,
+        )
+        entry["status"] = "paused"
+        return True
+    result = webui_task.request_pause(task_id)
+    if result == "paused":
+        entry["status"] = "paused"
+    return result in {"paused", "pause_requested", "complete"}
+
+
+def _resume_batch_queue_entry(entry):
+    task_id = entry.get("task_id")
+    if not task_id:
+        return False
+    try:
+        webui_task.resume_generation(task_id)
+    except ValueError as exc:
+        st.error(str(exc))
+        return False
+    entry["status"] = "running"
+    return True
 
 
 def _advance_batch_voiceover_queue():
@@ -8102,8 +9875,16 @@ def _advance_batch_voiceover_queue():
         if _batch_queue_task_is_finished(entry):
             task = sm.state.get_task(entry.get("task_id")) or {}
             state = _normalize_task_state(task.get("state"))
+            if state == const.TASK_STATE_PROCESSING and task.get("pause_requested"):
+                state = const.TASK_STATE_PAUSE_REQUESTED
             if state == const.TASK_STATE_FAILED:
                 entry["status"] = "failed"
+            elif state == const.TASK_STATE_PAUSED:
+                entry["status"] = "paused"
+            elif state == const.TASK_STATE_ALIGNMENT_REQUIRED:
+                entry["status"] = "alignment_required"
+            elif state == const.TASK_STATE_GENERATION_BLOCKED:
+                entry["status"] = "generation_mode_blocked"
             else:
                 entry["status"] = "complete"
         else:
@@ -8162,24 +9943,194 @@ def _render_batch_task_progress():
                 logger.warning(f"failed to read batch task progress: {task_id}, {exc}")
                 task = {}
             state = _normalize_task_state(task.get("state"))
+            if state == const.TASK_STATE_PROCESSING and task.get("pause_requested"):
+                state = const.TASK_STATE_PAUSE_REQUESTED
             progress = max(0, min(100, int(task.get("progress", 0) or 0)))
             if queue_status == "queued":
                 status = "等待中"
+            elif queue_status == "paused":
+                status = tr("Task Status Paused")
             elif queue_status == "failed":
                 status = tr("Task Status Failed")
+            elif queue_status == "alignment_required":
+                status = "字幕待对齐"
             elif queue_status == "complete":
                 status = tr("Task Status Complete")
             else:
                 status = _task_state_label(state, bool(task.get("videos")))
             st.caption(f"{label} · {status}")
-            st.progress(progress, text=f"{progress}%")
+            st.progress(progress, text=_task_progress_text(task))
+            action_cols = st.columns(2)
+            if queue_status == "running" and task.get("pause_requested"):
+                action_cols[0].button(
+                    tr("Task Pausing"),
+                    key=f"pause_batch_task_{task_id}",
+                    use_container_width=True,
+                    disabled=True,
+                )
+            elif queue_status in {"queued", "running"}:
+                if action_cols[0].button(
+                    tr("Pause Task"),
+                    key=f"pause_batch_task_{task_id}",
+                    use_container_width=True,
+                    disabled=bool(task.get("pause_requested")),
+                ):
+                    entry = next(
+                        (
+                            candidate
+                            for candidate in queue_entries
+                            if candidate.get("task_id") == task_id
+                        ),
+                        None,
+                    )
+                    if entry and _pause_batch_queue_entry(entry):
+                        st.session_state["batch_voiceover_queue_entries"] = queue_entries
+                        st.rerun(scope="app")
+            elif queue_status in {"paused", "failed", "alignment_required"}:
+                if action_cols[0].button(
+                    tr("Resume Task"),
+                    key=f"resume_batch_task_{task_id}",
+                    use_container_width=True,
+                ):
+                    entry = next(
+                        (
+                            candidate
+                            for candidate in queue_entries
+                            if candidate.get("task_id") == task_id
+                        ),
+                        None,
+                    )
+                    if entry and _resume_batch_queue_entry(entry):
+                        st.session_state["batch_voiceover_queue_entries"] = queue_entries
+                        st.rerun(scope="app")
+            if action_cols[1].button(
+                tr("Regenerate Task"),
+                key=f"restore_batch_task_{task_id}",
+                use_container_width=True,
+                disabled=queue_status == "running",
+            ):
+                _queue_task_restore(task_id)
+
+
+def _render_batch_first_frame_preview(
+    params,
+    *,
+    task_index,
+    script_text,
+    asset_source,
+    asset_type,
+):
+    preview_button = st.button(
+        "生成所选任务首帧预览",
+        key="batch_first_frame_preview_button",
+        icon=":material/image_search:",
+        use_container_width=True,
+        disabled=not bool(script_text),
+    )
+    if preview_button:
+        subtitle_text = preview_service.preview_caption_text(
+            script_text, script_text[:40], max_length=34
+        )
+        if params.short_voiceover_subtitles and subtitle_text:
+            formatted_preview = subtitle.format_short_voiceover_subtitles(
+                subtitle_text
+            )
+            subtitle_text = next(
+                (
+                    line.strip()
+                    for line in formatted_preview.splitlines()
+                    if line.strip()
+                ),
+                subtitle_text,
+            )
+        selected_font_path = font_library.resolve_font_path(
+            params.font_name, font_dir
+        )
+        try:
+            if asset_source == "grouped_upload":
+                task_materials = st.session_state.get(
+                    _batch_task_materials_key(task_index), []
+                ) or []
+                preview_result = preview_service.render_local_first_frame_preview(
+                    uploaded_files=task_materials,
+                    persisted_materials=[],
+                    params=params,
+                    subtitle_text=subtitle_text,
+                    font_path=selected_font_path,
+                )
+                if preview_result is None:
+                    st.warning(f"请先为任务 {task_index} 上传至少一个素材。")
+                    return
+            else:
+                api_key = _effective_first_material_api_key("pexels_api_keys")
+                if not api_key:
+                    st.error(tr("Please Enter the Pexels API Key"))
+                    return
+                query = preview_service.build_preview_query("", "", script_text)
+                orientation = _get_pexels_material_orientation(params)
+                if asset_type == "image":
+                    cards = preview_service.fetch_pexels_image_preview_items(
+                        query,
+                        api_key=api_key,
+                        orientation=orientation,
+                        limit=1,
+                    )
+                else:
+                    cards = preview_service.fetch_pexels_preview_items(
+                        query,
+                        api_key=api_key,
+                        orientation=orientation,
+                        limit=1,
+                    )
+                if not cards:
+                    st.warning("没有找到可用于首帧预览的 Pexels 素材。")
+                    return
+                card = cards[0]
+                preview_result = preview_service.render_remote_first_frame_preview(
+                    image_url=card["image_url"],
+                    source_name=f"Pexels · {card.get('creator') or '素材'}",
+                    params=params,
+                    subtitle_text=subtitle_text,
+                    font_path=selected_font_path,
+                )
+        except Exception as exc:
+            logger.warning(f"batch first-frame preview failed: {exc}")
+            st.error(f"任务 {task_index} 首帧预览失败：{exc}")
+        else:
+            preview_result["task_index"] = int(task_index)
+            st.session_state["batch_first_frame_preview"] = preview_result
+
+    preview_state = st.session_state.get("batch_first_frame_preview")
+    if preview_state and preview_state.get("task_index") == int(task_index):
+        renderer_label = {
+            "balanced": "均衡模式真实字幕",
+            "compatibility": "兼容模式字幕",
+            "none": "无字幕",
+        }.get(preview_state.get("subtitle_renderer"), "当前字幕")
+        with st.expander(
+            f"任务 {task_index} 首帧预览 · {renderer_label}", expanded=True
+        ):
+            st.image(
+                preview_state["image_bytes"],
+                caption=f"任务 {task_index} · {preview_state.get('source_name', '首帧')}",
+                use_container_width=False,
+            )
 
 
 def _render_batch_voiceover_workspace(params):
+    restored_params = st.session_state.pop("persistent_batch_restored_params", None)
+    if restored_params:
+        restored = VideoParams.model_validate(restored_params)
+        safe_restored = generation_presets.project_preset_params(restored)
+        _apply_restored_params(safe_restored, preserve_task_inputs=True)
+        for field_name, value in safe_restored.items():
+            if hasattr(params, field_name):
+                setattr(params, field_name, value)
     st.subheader("批量口播")
     st.caption(
         "先确定本批次需要几个任务，再逐条展开配置。每条任务独立排队生成，不会和单条精修状态冲突。"
     )
+    _render_video_generation_mode_control(params, scope="batch")
     setup_cols = st.columns([1, 2])
     with setup_cols[0]:
         task_count = stable_selectbox(
@@ -8196,6 +10147,7 @@ def _render_batch_voiceover_workspace(params):
             use_container_width=True,
         )
     if create_cards:
+        st.session_state.pop("persistent_batch_id", None)
         st.session_state["batch_voiceover_task_cards"] = [
             {"index": index} for index in range(1, int(task_count) + 1)
         ]
@@ -8209,6 +10161,31 @@ def _render_batch_voiceover_workspace(params):
 
     with st.container(border=True, key="batch_shared_settings_box"):
         st.write("批量统一设置")
+        preview_task_index = stable_selectbox(
+            "预览任务",
+            options=[card["index"] for card in cards],
+            default_value=cards[0]["index"],
+            key="batch_preview_task_select",
+            format_func=lambda index: f"任务 {index}",
+            help="字幕效果和完整配音预览会使用这条任务的文案与音色。",
+        )
+        preview_script = str(
+            st.session_state.get(_batch_task_script_key(preview_task_index), "")
+            or ""
+        ).strip()
+        preview_segments = _segments_from_state(
+            _batch_task_segments_key(preview_task_index)
+        )
+        if preview_segments:
+            preview_script = "\n\n".join(item.text for item in preview_segments)
+        preview_voice_name = st.session_state.get(
+            localized_widget_key(_batch_task_voice_key(preview_task_index)),
+            params.voice_name,
+        )
+        if preview_script:
+            st.caption(f"当前预览：任务 {preview_task_index}")
+        else:
+            st.caption(f"请先填写任务 {preview_task_index} 的口播文案，再预览完整配音。")
         cols = st.columns(3)
         with cols[0]:
             batch_asset_source = stable_selectbox(
@@ -8245,38 +10222,187 @@ def _render_batch_voiceover_workspace(params):
         params.match_materials_to_script = True
         params.video_concat_mode = VideoConcatMode.sequential
         params.video_count = 1
+        _render_complete_video_canvas_controls(params)
         _render_material_canvas_controls_v2(params)
         audio_cols = st.columns(2)
-        uploaded_audio_file, uploaded_bgm_file, voice_mode = _render_audio_settings(
-            audio_cols[0], params
+        (
+            uploaded_audio_file,
+            uploaded_bgm_file,
+            voice_mode,
+            batch_voice_catalog,
+        ) = _render_audio_settings(
+            audio_cols[0],
+            params,
+            preview_script=preview_script,
+            preview_voice_name=preview_voice_name,
         )
-        _render_subtitle_settings(audio_cols[1], params)
+        _render_subtitle_settings(
+            audio_cols[1], params, preview_script=preview_script
+        )
+        _render_batch_first_frame_preview(
+            params,
+            task_index=preview_task_index,
+            script_text=preview_script,
+            asset_source=batch_asset_source,
+            asset_type=batch_asset_type,
+        )
         if voice_mode == VOICE_MODE_UPLOAD:
             st.warning("批量任务暂不支持统一上传配音。请使用系统配音，或切回单条精修逐条上传配音。")
+        elif voice_mode == VOICE_MODE_TTS and batch_voice_catalog:
+            st.caption("配音服务、语速和音量整批共用；每条任务可在任务卡片中单独选择音色。")
+
+    generation_preset_panel.render_generation_preset_panel(
+        params, context="batch"
+    )
 
     local_file_types = sorted(
         extension.removeprefix(".") for extension in LOCAL_MATERIAL_EXTENSIONS
     )
     rows = []
     ready_items = []
+    durable_drafts = []
     for card in cards:
         index = card["index"]
         script_key = _batch_task_script_key(index)
         materials_key = _batch_task_materials_key(index)
-        with st.expander(f"任务 {index}", expanded=False):
+        persisted_materials_key = f"batch_task_{index}_persisted_uploads"
+        shot_count_key = _batch_task_shot_count_key(index)
+        task_voice_name = params.voice_name
+        task_materials = st.session_state.get(materials_key, []) or st.session_state.get(
+            persisted_materials_key, []
+        ) or []
+        explicit_segments = ()
+        segments = []
+        segment_count_valid = True
+        match_confirmed = True
+        task_segment_mode = "automatic"
+        with st.expander(
+            f"任务 {index}",
+            expanded=st.session_state.get("batch_expanded_task_index") == index,
+        ):
+            task_segment_mode = st.radio(
+                "该任务分段方式",
+                options=["automatic", "explicit"],
+                format_func={
+                    "explicit": "使用已分好的镜头",
+                    "automatic": "按镜头数自动拆分",
+                }.get,
+                horizontal=True,
+                key=f"batch_task_{index}_segment_mode",
+            )
+            script_document = st.file_uploader(
+                "上传该任务口播 TXT（可选）",
+                type=["txt"],
+                key=f"batch_task_{index}_script_file",
+                help=(
+                    "上传后会自动读取到下方口播框，仍可继续编辑；"
+                    "支持 UTF-8 和常见中文 GBK/GB18030 编码。"
+                ),
+            )
+            imported_script_notice = ""
+            if script_document is not None:
+                script_payload = _uploaded_file_bytes(script_document)
+                script_digest = hashlib.sha256(script_payload).hexdigest()
+                digest_key = f"batch_task_{index}_script_file_digest"
+                if st.session_state.get(digest_key) != script_digest:
+                    try:
+                        imported_script = segmented_script.read_segmented_document(
+                            script_document.name, script_payload
+                        ).strip()
+                    except (OSError, ValueError) as exc:
+                        st.error(f"任务 {index} 口播 TXT 读取失败：{exc}")
+                    else:
+                        st.session_state[script_key] = imported_script
+                        st.session_state[digest_key] = script_digest
+                        imported_script_notice = (
+                            f"已读取 {script_document.name}，可在下方继续修改。"
+                        )
+            segment_document = None
+            if task_segment_mode == "explicit":
+                segment_document = st.file_uploader(
+                    "上传该任务分段文档（可选）",
+                    type=["txt", "md", "docx"],
+                    key=f"batch_task_{index}_segment_document",
+                )
             script_text = st.text_area(
-                "口播文案",
+                "口播文案或已分段内容",
                 height=180,
                 key=script_key,
             ).strip()
+            if imported_script_notice:
+                st.success(imported_script_notice)
+            segment_source = script_text
+            if segment_document is not None:
+                try:
+                    segment_source = segmented_script.read_segmented_document(
+                        segment_document.name,
+                        _uploaded_file_bytes(segment_document),
+                    )
+                except (OSError, ValueError) as exc:
+                    st.error(f"任务 {index} 分段文档读取失败：{exc}")
+                    segment_source = ""
+            if task_segment_mode == "explicit" and segment_source:
+                try:
+                    explicit_segments = segmented_script.parse_segmented_text(
+                        segment_source
+                    )
+                except ValueError as exc:
+                    st.error(f"任务 {index} 分段格式无法识别：{exc}")
+                else:
+                    st.session_state[_batch_task_segments_key(index)] = (
+                        _serialize_script_segments(explicit_segments)
+                    )
+                    script_text = "\n\n".join(
+                        item.text for item in explicit_segments
+                    )
+                    st.success(
+                        f"已识别 {len(explicit_segments)} 个分镜；未调用大语言模型分段。"
+                    )
+                    _render_storyboard_rows(
+                        _segments_to_storyboard_rows(
+                            material_plan.from_script_segments(explicit_segments)
+                        )
+                    )
+            if voice_mode == VOICE_MODE_TTS and batch_voice_catalog:
+                default_voice_name = (
+                    params.voice_name
+                    if params.voice_name in batch_voice_catalog
+                    else next(iter(batch_voice_catalog))
+                )
+                task_voice_name = stable_selectbox(
+                    "该任务音色",
+                    options=list(batch_voice_catalog),
+                    default_value=default_voice_name,
+                    key=_batch_task_voice_key(index),
+                    format_func=batch_voice_catalog.get,
+                )
+            if task_segment_mode == "automatic":
+                requested_count = st.number_input(
+                    "分镜镜头数",
+                    min_value=1,
+                    max_value=200,
+                    value=int(st.session_state.get(shot_count_key, 6) or 6),
+                    step=1,
+                    key=shot_count_key,
+                    help="每个批量任务可以单独设置；文案会按这个数量连续拆分。",
+                )
+                if int(requested_count) > 60:
+                    st.warning("超过 60 个分镜时，本地素材分析和匹配可能需要更长时间；系统不会减少分镜数。")
             if batch_asset_source == "grouped_upload":
-                st.file_uploader(
+                newly_uploaded_materials = st.file_uploader(
                     "上传该任务素材",
                     type=local_file_types
                     + [file_type.upper() for file_type in local_file_types],
                     accept_multiple_files=True,
                     key=materials_key,
                     help="这里上传的素材只属于当前任务。",
+                )
+                if newly_uploaded_materials:
+                    task_materials = newly_uploaded_materials
+                    st.session_state.pop(persisted_materials_key, None)
+                st.caption(
+                    f"已上传 {len(task_materials or [])} 个素材；"
+                    "分镜数以本任务设置或已识别分镜为准。"
                 )
             else:
                 st.text_input(
@@ -8285,14 +10411,53 @@ def _render_batch_voiceover_workspace(params):
                     key=f"batch_task_terms_{index}",
                     placeholder="留空则按口播文案自动生成",
                 )
-        script_text = str(st.session_state.get(script_key, "") or "").strip()
-        uploaded_materials = st.session_state.get(materials_key, []) or []
-        segments = material_plan.split_script_for_materials(
-            script_text,
-            mode=batch_match_mode,
-        )
+            shot_count = _resolve_batch_shot_count(
+                material_source=batch_asset_source,
+                uploaded_material_count=len(task_materials or []),
+                requested_shot_count=st.session_state.get(shot_count_key, 6),
+            )
+            segments = (
+                material_plan.from_script_segments(explicit_segments)
+                if explicit_segments
+                else []
+            )
+            if not segments and script_text and shot_count:
+                segments = material_plan.split_script_for_materials(
+                    script_text,
+                    mode=batch_match_mode,
+                    shot_count=shot_count,
+                )
+                if len(segments) != shot_count:
+                    segment_count_valid = False
+                    st.error(
+                        f"任务 {index}：当前文案只能形成 {len(segments)} 个非空分镜，"
+                        f"不能生成请求的 {shot_count} 个分镜。"
+                    )
+            if segments:
+                st.session_state[_batch_task_segments_key(index)] = (
+                    _serialize_script_segments(segments)
+                )
+            if batch_asset_source == "grouped_upload" and segments and segment_count_valid:
+                match_confirmed = _render_batch_local_matching(
+                    index, segments, task_materials
+                )
+        raw_script_text = str(st.session_state.get(script_key, "") or "").strip()
+        if task_segment_mode != "explicit":
+            script_text = raw_script_text
+        uploaded_materials = st.session_state.get(materials_key, []) or st.session_state.get(
+            persisted_materials_key, []
+        ) or []
         has_materials = batch_asset_source != "grouped_upload" or bool(uploaded_materials)
-        ready = bool(script_text) and has_materials and voice_mode != VOICE_MODE_UPLOAD
+        has_voice = voice_mode != VOICE_MODE_TTS or bool(task_voice_name)
+        ready = (
+            bool(script_text)
+            and has_materials
+            and has_voice
+            and match_confirmed
+            and segment_count_valid
+            and bool(segments)
+            and voice_mode != VOICE_MODE_UPLOAD
+        )
         if ready:
             ready_items.append(
                 {
@@ -8300,8 +10465,49 @@ def _render_batch_voiceover_workspace(params):
                     "script": script_text,
                     "summary": script_text[:36],
                     "materials": uploaded_materials,
+                    "segments": segments,
+                    "explicit_segments": explicit_segments,
+                    "material_matches": list(
+                        st.session_state.get(_batch_task_matches_key(index), []) or []
+                    ),
+                    "material_match_strategy": st.session_state.get(
+                        f"batch_task_{index}_material_match_strategy",
+                        "filename_order",
+                    ),
+                    "voice_name": task_voice_name,
                 }
             )
+        draft_params = params.model_copy(deep=True)
+        draft_params.video_script = script_text
+        draft_params.video_subject = script_text[:36] or f"任务 {index}"
+        draft_params.video_count = 1
+        draft_params.voice_name = task_voice_name
+        draft_params.script_segments = [
+            ScriptSegmentParams(
+                index=segment.index,
+                title=segment.title,
+                text=segment.text,
+            )
+            for segment in segments
+        ]
+        draft_params.material_match_strategy = st.session_state.get(
+            f"batch_task_{index}_material_match_strategy", "filename_order"
+        )
+        durable_drafts.append(
+            batch_workspace.BatchDraftTask(
+                index=index,
+                params=draft_params,
+                segments=tuple(draft_params.script_segments),
+                uploads=tuple(
+                    batch_workspace.UploadPayload(
+                        name=str(getattr(file, "name", f"material-{position}")),
+                        content=_uploaded_file_bytes(file),
+                    )
+                    for position, file in enumerate(uploaded_materials, start=1)
+                ),
+                match_strategy=draft_params.material_match_strategy,
+            )
+        )
         rows.append(
             {
                 "任务": index,
@@ -8314,6 +10520,12 @@ def _render_batch_voiceover_workspace(params):
             }
         )
     st.dataframe(rows, use_container_width=True, hide_index=True)
+
+    durable_started = batch_workspace.render_batch_workspace(
+        params,
+        drafts=durable_drafts,
+        title=f"批量口播 · {len(cards)} 个任务",
+    )
 
     can_submit = bool(ready_items) and voice_mode != VOICE_MODE_UPLOAD
     submit_batch = st.button(
@@ -8338,13 +10550,48 @@ def _render_batch_voiceover_workspace(params):
                 batch_params.video_script = item["script"]
                 batch_params.video_subject = item["summary"]
                 batch_params.video_count = 1
+                batch_params.voice_name = item["voice_name"]
+                if item.get("segments"):
+                    batch_params.video_script = "\n\n".join(
+                        segment.text for segment in item["segments"]
+                    )
+                    batch_params.video_subject = batch_params.video_script[:40]
+                    batch_params.script_segments = [
+                        ScriptSegmentParams(
+                            index=segment.index,
+                            title=segment.title,
+                            text=segment.text,
+                        )
+                        for segment in item["segments"]
+                    ]
+                    batch_params.material_matches = [
+                        MaterialMatchParams.model_validate(match)
+                        for match in item.get("material_matches", [])
+                    ]
+                    batch_params.material_match_strategy = item.get(
+                        "material_match_strategy", "filename_order"
+                    )
+                    batch_params.audio_timing_recognition_enabled = True
+                    batch_params.match_materials_to_script = True
+                    batch_params.video_concat_mode = VideoConcatMode.sequential
                 override_terms = st.session_state.get(
                     f"batch_task_terms_{item['index']}", ""
                 )
-                if str(override_terms or "").strip():
-                    batch_params.video_terms = str(override_terms).strip()
+                if params.video_source in {"pexels", "pexels_image"}:
+                    segment_terms = material_plan.build_segment_search_terms(
+                        item["segments"],
+                        asset_type=batch_asset_type,
+                    )
+                    base_term = str(override_terms or "").strip()
+                    if base_term:
+                        segment_terms = [
+                            f"{base_term} {term}".strip() for term in segment_terms
+                        ]
+                    batch_params.video_terms = segment_terms
                 if params.video_source == "local":
-                    local_videos_dir = utils.storage_dir("local_videos", create=True)
+                    local_videos_dir = os.path.join(
+                        utils.task_dir(task_id), "uploaded-materials"
+                    )
                     batch_params.video_materials = []
                     for file in material_upload.sort_uploads_by_filename_number(
                         item["materials"]
@@ -8380,6 +10627,9 @@ def _render_batch_voiceover_workspace(params):
                         "label": label,
                     }
                 )
+                # Persist every queued row immediately.  This makes regeneration
+                # and resume independent of Streamlit session memory.
+                task_artifacts.write_task_request(task_id, batch_params)
             st.session_state["batch_submitted_task_ids"] = submitted
             st.session_state["batch_voiceover_queue_entries"] = queue_entries
             st.success(f"已加入 {len(submitted)} 条任务，后台会按队列顺序生成。")
@@ -8387,7 +10637,7 @@ def _render_batch_voiceover_workspace(params):
             return True
 
     _render_batch_task_progress()
-    return False
+    return durable_started
 
 
 def _render_complete_video_workspace(params):
@@ -8401,6 +10651,12 @@ def _render_complete_video_workspace(params):
     )
     if entry_mode == "batch":
         return _render_batch_voiceover_workspace(params)
+
+    # 字幕设置和首帧预览位于导出设置之前。先从稳定控件状态恢复生成模式，
+    # 确保均衡模式预览在导出选项渲染前就选择最终成片所用的渲染器。
+    params.video_generation_mode = _selected_video_generation_mode(
+        scope="single"
+    )
 
     mode = st.segmented_control(
         "成片方式",
@@ -8425,6 +10681,17 @@ def _render_complete_video_workspace(params):
     }
     st.caption(mode_help.get(mode, ""))
 
+    # 画布控件位于素材来源控件之前，因此先从当前会话/配置恢复来源，
+    # 让每个来源仍然各自记住自己的成片比例。
+    params.video_source = str(
+        st.session_state.get(
+            localized_widget_key("video_source_select"),
+            config.app.get("video_source", params.video_source),
+        )
+        or params.video_source
+    )
+    _render_complete_video_canvas_controls(params)
+
     (
         complete_video_script_tab,
         complete_video_material_tab,
@@ -8442,14 +10709,21 @@ def _render_complete_video_workspace(params):
             uploaded_files = _render_mixed_local_material_uploader()
         segments = _render_material_planning_controls_v2(params, mode)
         _render_material_segment_board(params, mode, segments, uploaded_files)
+        if mode in {"upload", "mixed"}:
+            _render_local_material_preview(uploaded_files)
+        if mode == "upload":
+            _render_local_visual_matching(params, uploaded_files)
 
     with complete_video_audio_tab:
         audio_cols = st.columns(2)
-        uploaded_audio_file, uploaded_bgm_file, voice_mode = _render_audio_settings(
-            audio_cols[0], params
-        )
+        (
+            uploaded_audio_file,
+            uploaded_bgm_file,
+            voice_mode,
+            _voice_catalog,
+        ) = _render_audio_settings(audio_cols[0], params)
         _render_subtitle_settings(audio_cols[1], params)
-        script_signature = _complete_video_script_signature(params.video_script)
+        script_signature = _complete_workflow_script_signature(params.video_script)
         audio_ready = voice_mode != VOICE_MODE_UPLOAD or bool(uploaded_audio_file)
         audio_check_button = st.button(
             "确认配音字幕设置",
@@ -8494,13 +10768,34 @@ def _render_generation_controls(
     据此跳过页面末尾的重复请求。主脚本必须及时结束，定时 Fragment 才能持续
     刷新进度和任务日志。
     """
+    _apply_explicit_matching_params(params)
     restore_upload_requirements = st.session_state.get(
         "task_restore_upload_requirements", {}
     )
-    has_local_materials = bool(
-        uploaded_files or st.session_state.get("local_video_materials", [])
+    regeneration_source_task_id = st.session_state.get(
+        "regeneration_source_task_id", ""
     )
-    has_custom_audio = bool(uploaded_audio_file)
+    regeneration_reusable_inputs = st.session_state.get(
+        "regeneration_reusable_inputs", {}
+    )
+    reuse_original_inputs = bool(
+        st.session_state.get("regeneration_reuse_original_inputs", False)
+    )
+    has_local_materials = bool(
+        uploaded_files
+        or st.session_state.get("local_video_materials", [])
+        or (
+            reuse_original_inputs
+            and regeneration_reusable_inputs.get("video_materials")
+        )
+    )
+    has_custom_audio = bool(
+        uploaded_audio_file
+        or (
+            reuse_original_inputs
+            and regeneration_reusable_inputs.get("custom_audio_file")
+        )
+    )
     unmet_restore_requirements = _get_unmet_restore_upload_requirements(
         restore_upload_requirements,
         video_source=params.video_source,
@@ -8518,8 +10813,11 @@ def _render_generation_controls(
         # 已经得到明确处理，清除标记，避免后续普通生成继续显示旧提示。
         st.session_state.pop("task_restore_upload_requirements", None)
 
+    generation_preset_panel.render_generation_preset_panel(
+        params, context="single"
+    )
     _render_settings_transfer(params)
-    _render_effect_preview_controls(params)
+    _render_effect_preview_controls(params, mode, uploaded_files)
     workflow_issues = _get_complete_video_workflow_issues(
         params, mode, uploaded_files, uploaded_audio_file, voice_mode
     )
@@ -8605,9 +10903,13 @@ def _render_generation_controls(
         if voice_mode == VOICE_MODE_UPLOAD and not uploaded_audio_file:
             # 上传音频是用户显式选择的配音方式，缺少文件时不能静默退回 TTS。
             # 在任务启动前拦截，避免产生与用户选择不一致的成片。
-            _remove_active_generation_task(task_id)
-            st.error(tr("Please Upload Voiceover File First"))
-            st.stop()
+            if not (
+                reuse_original_inputs
+                and regeneration_reusable_inputs.get("custom_audio_file")
+            ):
+                _remove_active_generation_task(task_id)
+                st.error(tr("Please Upload Voiceover File First"))
+                st.stop()
 
         if "custom_audio" in unmet_restore_requirements:
             # 历史自定义音频不能自动回填。用户尚未重新上传且也没有主动更换音色时，
@@ -8615,6 +10917,29 @@ def _render_generation_controls(
             _remove_active_generation_task(task_id)
             st.error(tr("Task Restore Custom Audio Warning"))
             st.stop()
+
+        if regeneration_source_task_id and reuse_original_inputs:
+            replaced_fields = set()
+            if uploaded_files or params.video_source != "local":
+                replaced_fields.add("video_materials")
+            if uploaded_audio_file or voice_mode != VOICE_MODE_UPLOAD:
+                replaced_fields.add("custom_audio_file")
+            try:
+                params = webui_task.prepare_regeneration_params(
+                    regeneration_source_task_id,
+                    task_id,
+                    params,
+                    regeneration_reusable_inputs,
+                    replaced_fields=replaced_fields,
+                )
+            except (OSError, ValueError) as exc:
+                _remove_active_generation_task(task_id)
+                logger.warning(
+                    f"failed to reuse original task inputs: "
+                    f"source_task_id={regeneration_source_task_id}, error={exc}"
+                )
+                st.error(tr("Task Restore Failed"))
+                st.stop()
 
         if uploaded_bgm_file and bgm_service.should_use_bgm(
             params.bgm_type, params.bgm_volume
@@ -8659,7 +10984,11 @@ def _render_generation_controls(
             params.custom_audio_file = custom_audio_path
 
         if uploaded_files:
-            local_videos_dir = utils.storage_dir("local_videos", create=True)
+            # Keep uploads inside their owning task so editable regeneration can
+            # copy them safely without depending on a shared mutable directory.
+            local_videos_dir = os.path.join(
+                utils.task_dir(task_id), "uploaded-materials"
+            )
             # 每次重新上传时都以本次选择的素材为准，避免旧素材不断重复追加。
             params.video_materials = []
             persisted_local_materials = []
@@ -8733,6 +11062,7 @@ def _render_generation_controls(
                 capture_logs=not config.ui.get("hide_log", False),
                 voice_preview=reusable_voice_preview,
                 loomloom_video_request=loomloom_video_request,
+                source_task_id=regeneration_source_task_id or None,
             )
             if loomloom_video_request is not None:
                 # 一个报价只允许提交一次。后台请求自带稳定幂等 ID；提交成功后
@@ -8741,6 +11071,10 @@ def _render_generation_controls(
                 st.session_state["loomloom_video_quote"] = None
                 st.session_state["loomloom_video_input_signature"] = ""
                 st.session_state["loomloom_video_client_request_id"] = ""
+            st.session_state.pop("regeneration_source_task_id", None)
+            st.session_state.pop("regeneration_reusable_inputs", None)
+            st.session_state.pop("regeneration_reuse_original_inputs", None)
+            st.session_state.pop("task_restore_upload_requirements", None)
         except Exception:
             _remove_active_generation_task(task_id)
             st.error(tr("Video Generation Failed"))
@@ -8760,10 +11094,24 @@ def _render_application():
     if st.session_state.get("settings_dialog_open", False):
         _render_settings_dialog()
 
-    if _apply_pending_settings_preset():
-        st.success(tr("Settings Preset Imported"))
-
     restore_applied = _apply_pending_task_restore()
+    restore_pending = restore_applied or bool(
+        st.session_state.get("persistent_batch_restored_params")
+    )
+    preset_source, preset_payload = generation_preset_panel.take_startup_preset(
+        st.session_state,
+        restore_pending=restore_pending,
+    )
+    if preset_payload:
+        _apply_restored_params(preset_payload, preserve_task_inputs=True)
+        if preset_source == "import":
+            st.success(tr("Settings Preset Imported"))
+        elif preset_source == "named":
+            name = st.session_state.pop("named_generation_preset_name", "")
+            st.success(f"已应用参数预设：{name}" if name else "已应用参数预设")
+        elif preset_source == "default":
+            st.info("已为新任务应用默认参数预设")
+
     restore_candidate_id = st.session_state.get("task_restore_candidate_id")
     if restore_candidate_id:
         _render_task_restore_dialog(restore_candidate_id)
@@ -8774,6 +11122,8 @@ def _render_application():
     legacy_workflow_ids = {
         label: workflow_id for workflow_id, label in WORKFLOW_LABELS.items()
     }
+    if "creation_workflow_mode" not in st.session_state and st.query_params.get("mode") == "projects":
+        st.session_state["creation_workflow_mode"] = "project_import"
     saved_creation_mode = st.session_state.get("creation_workflow_mode")
     if saved_creation_mode in legacy_workflow_ids:
         st.session_state["creation_workflow_mode"] = legacy_workflow_ids[
@@ -8787,6 +11137,10 @@ def _render_application():
         horizontal=True,
         key="creation_workflow_mode",
     )
+    if creation_mode == "project_import":
+        from webui.project_panel import render
+        render()
+        return
     if creation_mode == "image_video":
         from webui.image_video_panel import render_image_video_panel
         render_image_video_panel()

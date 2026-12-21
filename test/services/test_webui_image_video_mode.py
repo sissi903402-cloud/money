@@ -16,11 +16,11 @@ def _start_main(**session_state):
     return app.run()
 
 
-def test_top_level_workflows_are_complete_video_and_ai_video_only():
+def test_top_level_workflows_include_local_project_import():
     app = _start_main()
     workflow = app.radio(key="creation_workflow_mode")
 
-    assert list(workflow.options) == ["完整视频生成", "AI 视频生成"]
+    assert list(workflow.options) == ["完整视频生成", "项目批量制作", "AI 视频生成"]
     assert "storyboard" not in workflow.options
 
 

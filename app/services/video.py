@@ -8,9 +8,10 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+from pathlib import Path
 from contextlib import ExitStack, redirect_stdout
 from functools import lru_cache
-from typing import List
+from typing import List, Sequence
 from loguru import logger
 import numpy as np
 from moviepy import (
@@ -22,6 +23,7 @@ from moviepy import (
     TextClip,
     VideoFileClip,
     afx,
+    vfx,
 )
 from moviepy.video.tools.subtitles import SubtitlesClip
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -37,6 +39,8 @@ from app.models.schema import (
     VideoTransitionMode,
 )
 from app.services import bgm as bgm_service
+from app.services import image_motion
+from app.services.segment_timeline import SegmentTimeline
 from app.services.utils import video_effects
 from app.utils import file_security, utils
 
@@ -858,6 +862,127 @@ def combine_videos(
     return combined_video_path
 
 
+def _prepare_timeline_material_clip(
+    video_path: str,
+    duration: float,
+    *,
+    target_width: int,
+    target_height: int,
+    clip_speed: float,
+    video_fit_mode: VideoFitMode | str,
+    visual_background_mode: str,
+    visual_position: str,
+    image_motion_mode: str = "none",
+    image_zoom_strength: str = "noticeable",
+):
+    """Prepare one material for exactly one audio-grounded segment."""
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("timeline segment duration must be positive")
+    image_suffixes = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+    is_image = Path(video_path).suffix.lower() in image_suffixes
+    clip = (
+        ImageClip(video_path).with_duration(duration)
+        if is_image
+        else _open_video_clip_quietly(video_path)
+    )
+    normalized_speed = utils.normalize_clip_speed(clip_speed)
+    if not is_image and normalized_speed != 1.0:
+        clip = clip.with_speed_scaled(normalized_speed)
+    if clip.duration <= 0:
+        close_clip(clip)
+        raise ValueError(f"material duration must be positive: {video_path}")
+    if clip.duration + 0.001 < duration:
+        clip = clip.with_effects([vfx.Loop(duration=duration)])
+    elif clip.duration > duration + 0.001:
+        clip = clip.subclipped(0, duration)
+    if tuple(clip.size) != (target_width, target_height):
+        clip = _fit_clip_to_canvas(
+            clip,
+            target_width=target_width,
+            target_height=target_height,
+            fit_mode=video_fit_mode,
+            background_mode=visual_background_mode,
+            position=visual_position,
+        )
+    if is_image and image_motion_mode == "zoom_in":
+        clip = video_effects.zoomin_transition(
+            clip,
+            duration,
+            max_scale=image_motion.zoom_scale(image_zoom_strength),
+        )
+    if hasattr(clip, "with_duration"):
+        clip = clip.with_duration(duration)
+    return clip
+
+
+def combine_videos_with_timeline(
+    combined_video_path: str,
+    video_paths: Sequence[str],
+    timeline: SegmentTimeline,
+    audio_file: str,
+    video_aspect: VideoAspect = VideoAspect.portrait,
+    threads: int = 2,
+    clip_speed: float = 1.0,
+    video_fit_mode: VideoFitMode = VideoFitMode.cover,
+    visual_background_mode: str = "black",
+    visual_position: str = "center",
+    image_motion_mode: str = "none",
+    image_zoom_strength: str = "noticeable",
+) -> str:
+    """Compose one ordered material per segment using canonical boundaries."""
+    del audio_file  # The validated timeline, not a second probe, owns duration.
+    segments = tuple(timeline.segments)
+    if not segments or len(video_paths) != len(segments):
+        raise ValueError(
+            "timeline composition requires exactly one material per segment"
+        )
+    aspect = VideoAspect(video_aspect)
+    target_width, target_height = aspect.to_resolution()
+    output_dir = os.path.dirname(combined_video_path)
+    os.makedirs(output_dir, exist_ok=True)
+    clip_files: list[str] = []
+    try:
+        for index, (video_path, segment) in enumerate(
+            zip(video_paths, segments), start=1
+        ):
+            duration = float(segment.end - segment.start)
+            clip = _prepare_timeline_material_clip(
+                video_path,
+                duration,
+                target_width=target_width,
+                target_height=target_height,
+                clip_speed=clip_speed,
+                video_fit_mode=video_fit_mode,
+                visual_background_mode=visual_background_mode,
+                visual_position=visual_position,
+                image_motion_mode=image_motion_mode,
+                image_zoom_strength=image_zoom_strength,
+            )
+            clip_file = os.path.join(output_dir, f"timeline-clip-{index}.mp4")
+            try:
+                _write_videofile_with_codec_fallback(
+                    clip,
+                    clip_file,
+                    codec=_get_configured_video_codec(),
+                    logger=None,
+                    fps=fps,
+                )
+            finally:
+                close_clip(clip)
+            clip_files.append(clip_file)
+
+        concat_video_clips_with_ffmpeg(
+            clip_files=clip_files,
+            output_file=combined_video_path,
+            threads=threads,
+            output_dir=output_dir,
+            max_duration=timeline.audio_duration,
+        )
+        return combined_video_path
+    finally:
+        delete_files(clip_files)
+
+
 def wrap_text(text, max_width, font="Arial", fontsize=60):
     # 字幕换行必须在真正创建 TextClip 前完成，否则 MoviePy 只会按原始文本
     # 计算渲染区域。这里用 PIL 按当前字体和字号测量宽度，确保每一行都尽量
@@ -1084,6 +1209,25 @@ def subtitle_font_supports_text(font_path: str, text: str) -> bool:
     return _subtitle_font_supports_sample(font_path, sample)
 
 
+def resolve_compatible_subtitle_font(font_path: str, text: str) -> str:
+    """为兼容模式选择真正包含当前字幕字形的字体。"""
+    requested = str(font_path or "")
+    if requested and os.path.isfile(requested) and subtitle_font_supports_text(
+        requested, text
+    ):
+        return requested
+
+    for fallback_name in (
+        "MicrosoftYaHeiBold.ttc",
+        "STHeitiMedium.ttc",
+        "MicrosoftYaHeiNormal.ttc",
+    ):
+        fallback = os.path.join(utils.font_dir(), fallback_name)
+        if os.path.isfile(fallback) and subtitle_font_supports_text(fallback, text):
+            return fallback
+    return requested
+
+
 def generate_video(
     video_path: str,
     audio_path: str,
@@ -1118,6 +1262,23 @@ def generate_video(
         if not params.font_name:
             params.font_name = "STHeitiMedium.ttc"
         font_path = os.path.join(utils.font_dir(), params.font_name)
+        subtitle_text = ""
+        if subtitle_path and os.path.isfile(subtitle_path):
+            try:
+                subtitle_text = Path(subtitle_path).read_text(
+                    encoding="utf-8-sig", errors="replace"
+                )
+            except OSError as exc:
+                logger.warning(f"failed to inspect subtitle text for font fallback: {exc}")
+        compatible_font = resolve_compatible_subtitle_font(font_path, subtitle_text)
+        if compatible_font and os.path.normcase(compatible_font) != os.path.normcase(
+            font_path
+        ):
+            logger.warning(
+                "subtitle font does not support the current text; "
+                f"fallback from {font_path} to {compatible_font}"
+            )
+            font_path = compatible_font
         if os.name == "nt":
             font_path = font_path.replace("\\", "/")
 
@@ -1397,6 +1558,7 @@ def render_image_zoom_video(
     image_path: str,
     clip_duration: int = 5,
     image_motion_mode: str = "zoom_in",
+    image_zoom_strength: str = "noticeable",
 ) -> str:
     """
     将单张本地图片渲染为带缓慢放大效果的 mp4 片段，返回输出文件路径。
@@ -1408,16 +1570,13 @@ def render_image_zoom_video(
     """
     clip = ImageClip(image_path).with_duration(clip_duration).with_position("center")
     try:
-        # Apply a zoom effect using the resize method.
-        # A lambda function is used to make the zoom effect dynamic over time.
-        # The zoom effect starts from the original size and gradually scales up to 120%.
-        # t represents the current time, and clip.duration is the total duration of the clip.
-        # Note: 1 represents 100% size, so 1.2 represents 120%.
         if image_motion_mode == "none":
             zoom_clip = clip
         else:
-            zoom_clip = clip.resized(
-                lambda t: 1 + (clip_duration * 0.03) * (t / clip.duration)
+            zoom_clip = video_effects.zoomin_transition(
+                clip,
+                clip_duration,
+                max_scale=image_motion.zoom_scale(image_zoom_strength),
             )
 
         # Optionally, create a composite video clip containing the zoomed clip.
@@ -1438,6 +1597,8 @@ def preprocess_video(
     materials: List[MaterialInfo],
     clip_duration=4,
     image_motion_mode: str = "zoom_in",
+    image_zoom_strength: str = "noticeable",
+    allowed_material_dirs: list[str] | None = None,
 ):
     # WebUI 在某些二次生成场景下可能传入空素材列表，这里直接返回空结果，避免抛出 NoneType 异常。
     if not materials:
@@ -1446,22 +1607,30 @@ def preprocess_video(
     # 仅返回通过预处理校验的素材，避免低分辨率图片继续进入后续的视频合成流程。
     valid_materials = []
     local_videos_dir = utils.storage_dir("local_videos", create=True)
+    allowed_directories = [local_videos_dir, *(allowed_material_dirs or [])]
 
     for material in materials:
         if not material.url:
             continue
 
-        try:
-            material_source_path = file_security.resolve_path_within_directory(
-                local_videos_dir, material.url
-            )
-        except ValueError as exc:
+        material_source_path = ""
+        path_errors = []
+        for allowed_directory in allowed_directories:
+            try:
+                material_source_path = file_security.resolve_path_within_directory(
+                    allowed_directory, material.url
+                )
+                break
+            except ValueError as exc:
+                path_errors.append(str(exc))
+        if not material_source_path:
             # local video_source 的素材路径来自 API 参数，必须限制在专用素材目录。
-            # 允许用户传文件名，也兼容历史返回的绝对路径，但不允许逃逸到系统
-            # 其他目录，避免任意文件读取或通过 MoviePy 探测本地敏感文件。
+            # WebUI 还可显式传入当前任务的 uploaded-materials 目录。
+            # 除这些白名单根目录外，不允许通过 MoviePy 探测本地文件。
             logger.warning(
                 f"skip unsafe local material: {material.url}, "
-                f"local_videos_dir: {local_videos_dir}, error: {str(exc)}"
+                f"allowed_directories: {allowed_directories}, "
+                f"errors: {path_errors}"
             )
             continue
 
@@ -1507,6 +1676,7 @@ def preprocess_video(
                     material_source_path,
                     clip_duration,
                     image_motion_mode=image_motion_mode,
+                    image_zoom_strength=image_zoom_strength,
                 )
                 material.url = video_file
                 logger.success(f"image processed: {video_file}")

@@ -105,3 +105,11 @@ class TaskManager:
 
     def queue_size(self):
         raise NotImplementedError()
+
+    def remove_queued_task(self, task_id: str) -> Dict | None:
+        """Remove one queued task by its submitted task ID without executing it."""
+        with self.lock:
+            return self._remove_queued_task(task_id)
+
+    def _remove_queued_task(self, task_id: str) -> Dict | None:
+        raise NotImplementedError()

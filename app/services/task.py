@@ -1,12 +1,15 @@
+import hashlib
 import math
 import os
 import re
 import socket
 import threading
 import time
+from collections import Counter
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from functools import partial
 from os import path
+from pathlib import Path
 from uuid import uuid4
 
 from loguru import logger
@@ -17,14 +20,19 @@ from app.models.schema import VideoConcatMode, VideoParams
 from app.services import bgm as bgm_service
 from app.services import (
     elevenlabs_music,
+    fast_video,
+    fast_video_pipeline,
     llm,
     loomloom,
     material,
+    material_plan,
     metaso_minimax,
     ofox,
     grok,
     sonilo,
     subtitle,
+    subtitle_alignment,
+    segment_timeline,
     task_artifacts,
     twelvelabs,
     video,
@@ -87,6 +95,278 @@ _VIDEO_MUSIC_PROVIDERS = {
         "display_name": "ElevenLabs",
     },
 }
+
+_PIPELINE_STAGE_ORDER = {
+    const.PIPELINE_STAGE_SCRIPT: 1,
+    const.PIPELINE_STAGE_TERMS: 2,
+    const.PIPELINE_STAGE_AUDIO: 3,
+    const.PIPELINE_STAGE_SUBTITLE: 4,
+    const.PIPELINE_STAGE_TIMELINE: 5,
+    const.PIPELINE_STAGE_MATERIALS: 6,
+    const.PIPELINE_STAGE_SEGMENTS: 7,
+    const.PIPELINE_STAGE_CONCAT: 8,
+    const.PIPELINE_STAGE_VIDEO: 9,
+}
+
+_GENERATION_STAGE_LABELS = {
+    const.PIPELINE_STAGE_SEGMENTS: "分镜渲染",
+    const.PIPELINE_STAGE_CONCAT: "片段拼接",
+    const.PIPELINE_STAGE_VIDEO: "字幕、配音与配乐合成",
+}
+_BALANCED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+
+class TaskPaused(Exception):
+    """Internal control signal indicating a safe persisted pause boundary."""
+
+
+class GenerationModeBlocked(RuntimeError):
+    """The requested generation mode cannot continue without user action."""
+
+    def __init__(self, reason_code: str):
+        self.reason_code = str(reason_code or "generation_mode_unavailable")
+        super().__init__(self.reason_code)
+
+
+def block_generation_mode(
+    task_id: str,
+    *,
+    reason_code: str,
+    stage: str,
+    progress: int,
+) -> None:
+    """Persist a recoverable mode block and release the generation worker."""
+    artifacts = {}
+    try:
+        checkpoint = task_artifacts.read_pipeline_checkpoint(task_id)
+        artifacts.update(checkpoint.get("artifacts") or {})
+    except (FileNotFoundError, OSError, ValueError):
+        pass
+    artifacts.update(
+        generation_mode_requested="balanced",
+        generation_mode_actual=None,
+        generation_block_reason=str(reason_code),
+    )
+    task_artifacts.write_pipeline_checkpoint(
+        task_id,
+        stage=stage,
+        artifacts=artifacts,
+    )
+    sm.state.patch_task(
+        task_id,
+        state=const.TASK_STATE_GENERATION_BLOCKED,
+        progress=int(progress),
+        pipeline_stage=stage,
+        generation_mode_requested="balanced",
+        generation_mode_actual=None,
+        generation_block_reason=str(reason_code),
+        action_required="confirm_generation_mode",
+        pause_requested=False,
+    )
+    raise GenerationModeBlocked(str(reason_code))
+
+
+def _stage_at_least(stage: str, expected: str) -> bool:
+    return _PIPELINE_STAGE_ORDER.get(stage, 0) >= _PIPELINE_STAGE_ORDER[expected]
+
+
+def _read_resume_artifacts(task_id: str, params: VideoParams) -> dict:
+    try:
+        checkpoint = task_artifacts.read_pipeline_checkpoint(task_id)
+    except (FileNotFoundError, OSError, ValueError):
+        return {}
+
+    stage = checkpoint["stage"]
+    artifacts = dict(checkpoint["artifacts"])
+    script = artifacts.get("video_script")
+    if not _stage_at_least(stage, const.PIPELINE_STAGE_SCRIPT) or not isinstance(
+        script, str
+    ) or not script.strip():
+        return {}
+
+    valid = {"video_script": script, "stage": const.PIPELINE_STAGE_SCRIPT}
+    if _stage_at_least(stage, const.PIPELINE_STAGE_TERMS):
+        terms = artifacts.get("video_terms", [])
+        if isinstance(terms, list):
+            valid.update(video_terms=terms, stage=const.PIPELINE_STAGE_TERMS)
+        else:
+            return valid
+
+    if _stage_at_least(stage, const.PIPELINE_STAGE_AUDIO):
+        audio_file = str(artifacts.get("audio_file") or "")
+        try:
+            audio_duration = float(artifacts.get("audio_duration", 0))
+        except (TypeError, ValueError):
+            audio_duration = 0
+        if os.path.isfile(audio_file) and audio_duration > 0:
+            valid.update(
+                audio_file=audio_file,
+                audio_duration=audio_duration,
+                sub_maker=artifacts.get("sub_maker"),
+                stage=const.PIPELINE_STAGE_AUDIO,
+            )
+        else:
+            return valid
+
+    if _stage_at_least(stage, const.PIPELINE_STAGE_SUBTITLE):
+        subtitle_path = str(artifacts.get("subtitle_path") or "")
+        if not params.subtitle_enabled or (
+            subtitle_path and os.path.isfile(subtitle_path)
+        ):
+            valid.update(
+                subtitle_path=subtitle_path,
+                stage=const.PIPELINE_STAGE_SUBTITLE,
+            )
+        else:
+            return valid
+
+    if _stage_at_least(stage, const.PIPELINE_STAGE_TIMELINE):
+        timeline_path = str(artifacts.get("segment_timeline_path") or "")
+        timeline_mode = str(artifacts.get("timeline_mode") or "")
+        precise_timing_required = _should_use_smart_fish_alignment(
+            params, _configured_subtitle_provider(params)
+        )
+        if (
+            not precise_timing_required
+            or (
+                timeline_mode in {"precise", "hybrid"}
+                and os.path.isfile(timeline_path)
+            )
+            or (timeline_mode == "estimated" and params.allow_estimated_timeline)
+        ):
+            valid.update(
+                segment_timeline_path=timeline_path,
+                timeline_mode=timeline_mode or "legacy",
+                timeline_warning=artifacts.get("timeline_warning"),
+                subtitle_alignment_summary=artifacts.get(
+                    "subtitle_alignment_summary"
+                ),
+                stage=const.PIPELINE_STAGE_TIMELINE,
+            )
+        else:
+            return valid
+
+    if _stage_at_least(stage, const.PIPELINE_STAGE_MATERIALS):
+        materials = artifacts.get("materials")
+        if isinstance(materials, list) and materials and all(
+            os.path.isfile(str(item)) for item in materials
+        ):
+            valid.update(materials=materials, stage=const.PIPELINE_STAGE_MATERIALS)
+            partial_videos = artifacts.get("partial_videos")
+            partial_combined = artifacts.get("partial_combined_videos")
+            if (
+                isinstance(partial_videos, list)
+                and isinstance(partial_combined, list)
+                and len(partial_videos) == len(partial_combined)
+                and all(os.path.isfile(str(item)) for item in partial_videos)
+                and all(os.path.isfile(str(item)) for item in partial_combined)
+            ):
+                valid.update(
+                    partial_videos=partial_videos,
+                    partial_combined_videos=partial_combined,
+                    partial_warnings=artifacts.get("partial_warnings") or [],
+                )
+            balanced_video = artifacts.get("balanced_video")
+            if isinstance(balanced_video, dict):
+                valid["balanced_video"] = balanced_video
+                if stage in {
+                    const.PIPELINE_STAGE_SEGMENTS,
+                    const.PIPELINE_STAGE_CONCAT,
+                }:
+                    valid["stage"] = stage
+        else:
+            return valid
+
+    if _stage_at_least(stage, const.PIPELINE_STAGE_VIDEO):
+        videos = artifacts.get("videos")
+        combined = artifacts.get("combined_videos")
+        if (
+            isinstance(videos, list)
+            and videos
+            and all(os.path.isfile(str(item)) for item in videos)
+            and isinstance(combined, list)
+            and all(os.path.isfile(str(item)) for item in combined)
+        ):
+            valid.update(
+                videos=videos,
+                combined_videos=combined,
+                warnings=artifacts.get("warnings") or [],
+                stage=const.PIPELINE_STAGE_VIDEO,
+            )
+    return valid
+
+
+def checkpoint_or_pause(
+    task_id: str,
+    *,
+    stage: str,
+    progress: int,
+    artifacts: dict,
+    current: int | None = None,
+    total: int | None = None,
+    resumed: bool = False,
+) -> None:
+    """Persist stage output, then honor a pause request at this safe boundary."""
+    merged = {}
+    effective_stage = stage
+    try:
+        existing_checkpoint = task_artifacts.read_pipeline_checkpoint(task_id)
+        merged.update(existing_checkpoint["artifacts"])
+        existing_stage = existing_checkpoint["stage"]
+        if _PIPELINE_STAGE_ORDER.get(existing_stage, 0) > _PIPELINE_STAGE_ORDER.get(
+            stage, 0
+        ):
+            effective_stage = existing_stage
+    except (FileNotFoundError, OSError, ValueError):
+        pass
+    merged.update(artifacts)
+    detail = merged.get("progress_detail")
+    if current is not None or total is not None or not isinstance(detail, dict):
+        resolved_total = int(total) if total is not None else 1
+        resolved_current = int(current) if current is not None else resolved_total
+        detail = {
+            "stage": effective_stage,
+            "current": resolved_current,
+            "total": resolved_total,
+            "resumed": bool(resumed),
+        }
+        merged["progress_detail"] = detail
+    task_artifacts.write_pipeline_checkpoint(
+        task_id,
+        stage=effective_stage,
+        artifacts=merged,
+    )
+
+    current = sm.state.get_task(task_id) or {}
+    if current.get("state") == const.TASK_STATE_COMPLETE:
+        return
+    progress = max(int(progress), int(current.get("progress", 0) or 0))
+    fields = {
+        "progress": progress,
+        "pipeline_stage": effective_stage,
+        "progress_stage": str(detail.get("stage") or effective_stage),
+        "progress_current": int(detail.get("current") or 0),
+        "progress_total": int(detail.get("total") or 0),
+        "progress_resumed": bool(detail.get("resumed")),
+    }
+    if effective_stage in _GENERATION_STAGE_LABELS:
+        fields["generation_stage_label"] = _GENERATION_STAGE_LABELS[effective_stage]
+    if current.get("state") == const.TASK_STATE_PAUSE_REQUESTED or current.get(
+        "pause_requested"
+    ):
+        sm.state.patch_task(
+            task_id,
+            state=const.TASK_STATE_PAUSED,
+            pause_requested=False,
+            **fields,
+        )
+        raise TaskPaused(effective_stage)
+    sm.state.patch_task(
+        task_id,
+        state=const.TASK_STATE_PROCESSING,
+        pause_requested=False,
+        **fields,
+    )
 
 
 def _get_video_music_prompt(params: VideoParams) -> str:
@@ -286,6 +566,32 @@ def _mark_task_failed(
         **failure_details,
     )
     return failure
+
+
+def _mark_alignment_required(
+    task_id: str,
+    *,
+    reason: str,
+    audio_file: str,
+    subtitle_path: str,
+) -> dict:
+    """Persist a non-failure state that can retry from the existing audio."""
+    result = {
+        "task_id": task_id,
+        "state": const.TASK_STATE_ALIGNMENT_REQUIRED,
+        "progress": 45,
+        "pipeline_stage": const.PIPELINE_STAGE_SUBTITLE,
+        "action_required": "retry_alignment",
+        "alignment_failure_reason": str(reason or "alignment_unavailable"),
+        "audio_file": audio_file,
+        "subtitle_path": subtitle_path,
+        "error": (
+            "Precise narration timing is not ready. Retry alignment to continue "
+            "without regenerating the narration."
+        ),
+    }
+    sm.state.update_task(task_id, **{key: value for key, value in result.items() if key != "task_id"})
+    return result
 
 
 def generate_script(task_id, params):
@@ -518,6 +824,10 @@ def generate_audio(
         )
         return None, None, None
 
+    subtitle_provider = config.app.get("subtitle_provider", "edge").strip().lower()
+    if _should_use_smart_fish_alignment(params, subtitle_provider):
+        subtitle_alignment.prepare_fish_alignment()
+
     if not custom_audio_file:
         reusable_preview = _resolve_reusable_voice_preview(
             task_id,
@@ -528,6 +838,12 @@ def generate_audio(
         if reusable_preview:
             return reusable_preview
 
+        from app.services import project_speed
+        folder = Path(utils.task_dir(task_id))
+        if (folder / project_speed.OPTIONS).is_file():
+            prepared = project_speed.prepare_voice(folder, params, video_script)
+            if prepared:
+                return prepared
         logger.info("no custom audio file provided, using TTS to generate audio.")
         audio_file = path.join(utils.task_dir(task_id), "audio.mp3")
         sub_maker = voice.tts(
@@ -571,7 +887,41 @@ def generate_audio(
         return custom_audio_file, audio_duration, None
 
 
-def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
+def _should_use_smart_fish_alignment(params, subtitle_provider: str) -> bool:
+    settings = subtitle_alignment.AlignmentSettings.from_mapping(
+        config.subtitle_alignment
+    )
+    precise_timing_requested = bool(
+        getattr(params, "audio_timing_recognition_enabled", False)
+    ) or voice.is_fish_audio_voice(getattr(params, "voice_name", ""))
+    return (
+        subtitle_provider == "edge"
+        and settings.mode == "smart"
+        and bool(getattr(params, "subtitle_enabled", False))
+        and precise_timing_requested
+        and not getattr(params, "custom_audio_file", None)
+        and getattr(params, "storyboard_project", None) is None
+    )
+
+
+def _configured_subtitle_provider(params) -> str:
+    provider = str(config.app.get("subtitle_provider", "edge") or "").strip().lower()
+    if getattr(params, "storyboard_project", None) is not None:
+        return "edge"
+    return provider
+
+
+def generate_subtitle(
+    task_id,
+    params,
+    video_script,
+    sub_maker,
+    audio_file,
+    *,
+    return_alignment: bool = False,
+    progress_callback=None,
+    retry_estimated_alignment: bool = False,
+):
     """
     Generate subtitle for the video script.
     If subtitle generation is disabled or no subtitle maker is provided, it will return an empty string.
@@ -584,9 +934,7 @@ def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
         return ""
 
     subtitle_path = path.join(utils.task_dir(task_id), "subtitle.srt")
-    subtitle_provider = config.app.get("subtitle_provider", "edge").strip().lower()
-    if getattr(params, "storyboard_project", None) is not None:
-        subtitle_provider = "edge"
+    subtitle_provider = _configured_subtitle_provider(params)
     logger.info(f"\n\n## generating subtitle, provider: {subtitle_provider}")
 
     if not subtitle_provider:
@@ -603,7 +951,42 @@ def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
         )
         return ""
 
-    if subtitle_provider == "edge":
+    smart_alignment_used = False
+    alignment_result = None
+    if _should_use_smart_fish_alignment(params, subtitle_provider):
+        try:
+            alignment_kwargs = {}
+            if progress_callback is not None:
+                alignment_kwargs["progress_callback"] = progress_callback
+            if retry_estimated_alignment:
+                alignment_kwargs["retry_estimated_only"] = True
+            alignment_result = subtitle_alignment.generate_fish_aligned_subtitle(
+                audio_file=audio_file,
+                script=video_script,
+                subtitle_file=subtitle_path,
+                short_subtitles=getattr(
+                    params, "short_voiceover_subtitles", False
+                ),
+                **alignment_kwargs,
+            )
+            smart_alignment_used = True
+            report = alignment_result.report
+            from app.services import project_speed
+            project_speed.log(Path(subtitle_path).parent, subtitle_s=round(report.elapsed_seconds, 2),
+                              subtitles="复用对齐" if report.cache_hit else "重新对齐")
+            logger.info(
+                "Fish Audio subtitle alignment: "
+                f"strategy={report.strategy}, elapsed={report.elapsed_seconds:.2f}s, "
+                f"coverage={report.coverage:.3f}, cache_hit={report.cache_hit}, "
+                f"fallback={report.fallback_reason or '<none>'}"
+            )
+        except Exception as exc:
+            logger.warning(
+                "Fish Audio smart subtitle alignment failed; using legacy "
+                f"timeline: {type(exc).__name__}: {exc}"
+            )
+
+    if subtitle_provider == "edge" and not smart_alignment_used:
         voice.create_subtitle(
             text=video_script, sub_maker=sub_maker, subtitle_file=subtitle_path
         )
@@ -629,7 +1012,10 @@ def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
             subtitle_path, utils.font_dir(params.font_name),
             params.font_size, params.stroke_width,
         )
-    elif getattr(params, "short_voiceover_subtitles", False):
+    elif (
+        getattr(params, "short_voiceover_subtitles", False)
+        and not smart_alignment_used
+    ):
         subtitle.reflow_srt_with_short_voiceover_subtitles(subtitle_path)
 
     subtitle_lines = subtitle.file_to_subtitles(subtitle_path)
@@ -637,7 +1023,253 @@ def generate_subtitle(task_id, params, video_script, sub_maker, audio_file):
         logger.warning(f"subtitle file is invalid: {subtitle_path}")
         return ""
 
+    if return_alignment:
+        return subtitle_path, alignment_result
     return subtitle_path
+
+
+def _sha256_file(file_path: str) -> str:
+    digest = hashlib.sha256()
+    with open(file_path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _subtitle_chunk_progress_callback(
+    task_id: str,
+    audio_file: str,
+    audio_duration: float,
+    subtitle_path: str,
+):
+    """Persist safe per-chunk alignment boundaries within the 40-45% stage."""
+
+    def update(progress: subtitle_alignment.ChunkProgress) -> None:
+        total = max(1, int(progress.total))
+        current = min(total, max(0, int(progress.current)))
+        overall = min(45, 40 + int((5 * current) / total))
+        checkpoint_or_pause(
+            task_id,
+            stage=const.PIPELINE_STAGE_SUBTITLE,
+            progress=overall,
+            artifacts={
+                "audio_file": audio_file,
+                "audio_duration": float(audio_duration),
+                "subtitle_path": subtitle_path,
+                "subtitle_alignment_progress": {
+                    "cache_hits": int(progress.cache_hits),
+                    "precise": int(progress.precise),
+                    "hybrid": int(progress.hybrid),
+                    "estimated": int(progress.estimated),
+                },
+            },
+            current=current,
+            total=total,
+            resumed=bool(progress.resumed),
+        )
+
+    return update
+
+
+def order_task_local_materials(task_id: str, params: VideoParams):
+    """Validate task ownership and select one unique local material per segment."""
+    materials = list(params.video_materials or [])
+    segments = list(getattr(params, "script_segments", []) or [])
+    matches = list(getattr(params, "material_matches", []) or [])
+    if not segments and not matches:
+        return materials
+
+    expected_count = len(segments)
+    if not expected_count or len(materials) < expected_count:
+        raise ValueError(
+            f"素材不足：当前 {expected_count} 段、{len(materials)} 个素材，"
+            f"还缺少 {max(0, expected_count - len(materials))} 份"
+        )
+    segment_indexes = [item.index for item in segments]
+    if segment_indexes != list(range(1, expected_count + 1)):
+        raise ValueError("分镜编号必须从 1 开始连续排列")
+
+    upload_root = (
+        os.path.realpath(os.path.join(utils.task_dir(task_id), "uploaded-materials"))
+    )
+    by_hash = {}
+    for item in materials:
+        resolved = os.path.realpath(str(item.url or ""))
+        try:
+            owned = os.path.commonpath([upload_root, resolved]) == upload_root
+        except ValueError:
+            owned = False
+        if not owned or not os.path.isfile(resolved):
+            raise ValueError("素材不属于当前任务，不能跨任务复用匹配路径")
+        content_hash = _sha256_file(resolved)
+        if content_hash in by_hash:
+            raise ValueError("素材内容重复，无法建立一一对应")
+        by_hash[content_hash] = item
+
+    strategy = getattr(params, "material_match_strategy", "filename_order")
+    if strategy == "filename_order":
+        if matches:
+            raise ValueError("文件名顺序模式不能携带本地模型匹配结果")
+        selected = materials[:expected_count]
+        selected_ids = list(by_hash)[:expected_count]
+        unused_ids = list(by_hash)[expected_count:]
+        source_counts = {"filename_order": expected_count}
+    else:
+        if len(matches) != expected_count:
+            raise ValueError("分镜与已确认匹配数量必须一致")
+        match_indexes = [item.segment_index for item in matches]
+        if sorted(match_indexes) != segment_indexes or len(set(match_indexes)) != len(matches):
+            raise ValueError("已确认匹配缺少分镜或含有重复分镜")
+        match_ids = [item.material_id for item in matches]
+        if len(set(match_ids)) != len(match_ids) or not set(match_ids).issubset(by_hash):
+            raise ValueError("素材内容已变化，请重新分析并确认画面匹配")
+        ordered_matches = sorted(matches, key=lambda value: value.segment_index)
+        selected_ids = [item.material_id for item in ordered_matches]
+        selected = [by_hash[material_id] for material_id in selected_ids]
+        selected_set = set(selected_ids)
+        unused_ids = [material_id for material_id in by_hash if material_id not in selected_set]
+        source_counts = dict(
+            Counter(str(getattr(item, "source", "filename_order")) for item in ordered_matches)
+        )
+
+    task_artifacts.write_material_selection(
+        task_id,
+        canonical_segment_signature=material_plan.canonical_segment_signature(segments),
+        selected_material_ids=selected_ids,
+        unused_material_ids=unused_ids,
+        source_counts=source_counts,
+    )
+    return selected
+
+
+def balanced_static_preflight(
+    params: VideoParams,
+    material_paths,
+) -> tuple[bool, str]:
+    """Check balanced-mode constraints that do not depend on audio alignment."""
+    if getattr(params, "video_generation_mode", "balanced") == "compatibility":
+        return False, "explicit_compatibility"
+    if params.video_source != "local":
+        return False, "unsupported_source"
+    if getattr(params, "storyboard_project", None) is not None:
+        return False, "storyboard_unsupported"
+    if int(params.video_count or 1) != 1:
+        return False, "multiple_outputs_unsupported"
+    transition = getattr(params.video_transition_mode, "value", params.video_transition_mode)
+    if transition not in (None, "", "None"):
+        return False, "transition_unsupported"
+    if float(params.video_clip_speed or 1.0) != 1.0:
+        return False, "clip_speed_unsupported"
+    materials = [str(item) for item in (material_paths or [])]
+    if any(Path(item).suffix.lower() not in _BALANCED_IMAGE_EXTENSIONS for item in materials):
+        return False, "non_image_material"
+    return True, "eligible"
+
+
+def is_balanced_pipeline_eligible(
+    params: VideoParams,
+    material_paths,
+    timeline,
+) -> tuple[bool, str]:
+    """Return whether the task can use the deterministic FFmpeg fast path."""
+    static_eligible, static_reason = balanced_static_preflight(params, material_paths)
+    if not static_eligible:
+        return False, static_reason
+    materials = [str(item) for item in (material_paths or [])]
+    strategy = str(getattr(timeline, "alignment_strategy", "") or "")
+    segments = list(getattr(timeline, "segments", ()) or ())
+    if not segments or strategy not in {
+        "asr_forced_alignment",
+        "hybrid_chunk_alignment",
+    }:
+        return False, "precise_timeline_missing"
+    if len(materials) != len(segments):
+        return False, "timeline_material_count_mismatch"
+    return True, "eligible"
+
+
+def prepare_segment_timeline(
+    task_id: str,
+    params: VideoParams,
+    video_script: str,
+    audio_file: str,
+    audio_duration: float,
+    subtitle_path: str,
+    alignment_result=None,
+    *,
+    progress_callback=None,
+    retry_estimated_alignment: bool = False,
+) -> dict:
+    """Build the canonical timeline, retrying alignment on resume when needed."""
+    if alignment_result is None:
+        alignment_kwargs = {}
+        if progress_callback is not None:
+            alignment_kwargs["progress_callback"] = progress_callback
+        if retry_estimated_alignment:
+            alignment_kwargs["retry_estimated_only"] = True
+        alignment_result = subtitle_alignment.generate_fish_aligned_subtitle(
+            audio_file=audio_file,
+            script=video_script,
+            subtitle_file=subtitle_path,
+            short_subtitles=getattr(params, "short_voiceover_subtitles", False),
+            **alignment_kwargs,
+        )
+
+    report = alignment_result.report
+    failure_reason = report.fallback_reason or (
+        "low_alignment_coverage"
+        if report.coverage < 0.75
+        else "precise_alignment_unavailable"
+    )
+    try:
+        explicit_boundaries = tuple(
+            segment_timeline.SegmentBoundary(item.index, item.title, item.text)
+            for item in (getattr(params, "script_segments", []) or [])
+        )
+        timeline = segment_timeline.build_segment_timeline(
+            video_script,
+            explicit_boundaries,
+            alignment_result,
+            audio_duration,
+            audio_sha256=_sha256_file(audio_file),
+        )
+    except segment_timeline.TimelineAlignmentRequired:
+        if not params.allow_estimated_timeline:
+            return {
+                "mode": "required",
+                "failure_reason": failure_reason,
+                "alignment_result": alignment_result,
+            }
+        return {
+            "mode": "estimated",
+            "path": "",
+            "warning": {
+                "code": "estimated_timeline",
+                "message": (
+                    "Precise narration alignment was unavailable; the video used "
+                    "an estimated timeline and may drift."
+                ),
+                "reason": failure_reason,
+            },
+        }
+
+    timeline_path = task_artifacts.write_segment_timeline(task_id, timeline)
+    mode = (
+        "hybrid"
+        if alignment_result.report.strategy == "hybrid_chunk_alignment"
+        else "precise"
+    )
+    return {
+        "mode": mode,
+        "path": os.fspath(timeline_path),
+        "timeline": timeline,
+        "subtitle_alignment_summary": {
+            "total": int(report.total_chunks),
+            "precise": int(report.precise_chunks),
+            "hybrid": int(report.hybrid_chunks),
+            "estimated": int(report.estimated_chunks),
+        },
+    }
 
 
 def get_video_materials(
@@ -646,6 +1278,7 @@ def get_video_materials(
     video_terms,
     audio_duration,
     loomloom_video_request: loomloom.LoomLoomConfirmedVideoRequest | None = None,
+    preserve_local_images: bool = False,
 ):
     if getattr(params, "storyboard_project", None) is not None:
         from app.services import storyboard
@@ -653,10 +1286,24 @@ def get_video_materials(
         return storyboard.validate_ready(project)
     if params.video_source == "local":
         logger.info("\n\n## preprocess local materials")
+        try:
+            local_materials = order_task_local_materials(task_id, params)
+        except ValueError as exc:
+            _mark_task_failed(task_id, "materials", str(exc))
+            return None
+        if preserve_local_images and local_materials and all(
+            Path(str(item.url)).suffix.lower() in _BALANCED_IMAGE_EXTENSIONS
+            for item in local_materials
+        ):
+            return [str(item.url) for item in local_materials]
         materials = video.preprocess_video(
-            materials=params.video_materials,
+            materials=local_materials,
             clip_duration=params.video_clip_duration,
             image_motion_mode=params.image_motion_mode,
+            image_zoom_strength=params.image_zoom_strength,
+            allowed_material_dirs=[
+                path.join(utils.task_dir(task_id), "uploaded-materials")
+            ],
         )
         if not materials:
             _mark_task_failed(
@@ -736,6 +1383,7 @@ def get_video_materials(
                 materials=params.video_materials,
                 clip_duration=params.video_clip_duration,
                 image_motion_mode=params.image_motion_mode,
+                image_zoom_strength=params.image_zoom_strength,
             )
             uploaded_material_urls = [
                 material_info.url for material_info in uploaded_materials
@@ -758,6 +1406,7 @@ def get_video_materials(
                 max_clip_duration=params.video_clip_duration,
                 match_script_order=params.match_materials_to_script,
                 image_motion_mode=params.image_motion_mode,
+                image_zoom_strength=params.image_zoom_strength,
             )
         except volcengine_seedance.VolcEngineSeedanceError as exc:
             # 未确认状态和已生成但下载失败都对应一个可在方舟控制台恢复的远端
@@ -873,19 +1522,139 @@ def _record_loomloom_run_reference(
 
 
 def generate_final_videos(
-    task_id, params, downloaded_videos, audio_file, subtitle_path, audio_duration
+    task_id,
+    params,
+    downloaded_videos,
+    audio_file,
+    subtitle_path,
+    audio_duration,
+    resume_artifacts=None,
+    segment_timeline=None,
 ):
-    final_video_paths = []
-    combined_video_paths = []
-    warnings = []
+    resume_artifacts = resume_artifacts or {}
+    final_video_paths = list(resume_artifacts.get("partial_videos") or [])
+    combined_video_paths = list(
+        resume_artifacts.get("partial_combined_videos") or []
+    )
+    warnings = list(resume_artifacts.get("partial_warnings") or [])
     video_music_provider = _VIDEO_MUSIC_PROVIDERS.get(params.bgm_type)
     video_music_requested = (
         video_music_provider is not None
         and bgm_service.should_use_bgm(params.bgm_type, params.bgm_volume)
     )
+    balanced_resume = resume_artifacts.get("balanced_video")
+    prepared_provider_bgm = ""
+    if isinstance(balanced_resume, dict):
+        candidate = str(balanced_resume.get("prepared_bgm") or "")
+        if candidate and path.isfile(candidate):
+            prepared_provider_bgm = candidate
+    balanced_eligible, balanced_reason = is_balanced_pipeline_eligible(
+        params, downloaded_videos, segment_timeline
+    )
+    requested_mode = getattr(params, "video_generation_mode", "balanced")
+    if requested_mode == "balanced" and not balanced_eligible:
+        block_generation_mode(
+            task_id,
+            reason_code=balanced_reason,
+            stage=const.PIPELINE_STAGE_TIMELINE,
+            progress=45,
+        )
+    if balanced_eligible:
+        local_bgm_file = ""
+        if video_music_provider is None and bgm_service.should_use_bgm(
+            params.bgm_type, params.bgm_volume
+        ):
+            local_bgm_file = video.get_bgm_file(params.bgm_type, params.bgm_file)
+
+        prepare_bgm = None
+        if video_music_requested:
+            provider = video_music_provider
+
+            def prepare_bgm(combined_video_path: str) -> str:
+                nonlocal prepared_provider_bgm
+                if prepared_provider_bgm and path.isfile(prepared_provider_bgm):
+                    return prepared_provider_bgm
+                service = provider["service"]
+                generated_bgm_path = path.join(
+                    utils.task_dir(task_id),
+                    f"{params.bgm_type}-bgm-1{provider['suffix']}",
+                )
+                try:
+                    service.generate_bgm(
+                        video_path=combined_video_path,
+                        output_path=generated_bgm_path,
+                        video_duration=audio_duration,
+                        prompt=_get_video_music_prompt(params),
+                    )
+                    prepared_provider_bgm = generated_bgm_path
+                    return prepared_provider_bgm
+                except provider["error_type"] as exc:
+                    logger.warning(
+                        f"{provider['display_name']} BGM generation failed: "
+                        f"task_id={task_id}, video_index=1, error={exc}"
+                    )
+                    warnings.append(
+                        {"code": provider["warning_code"], "video_index": 1}
+                    )
+                    return ""
+
+        sm.state.patch_task(
+            task_id,
+            generation_mode_actual="balanced",
+            generation_stage_label=_GENERATION_STAGE_LABELS[
+                const.PIPELINE_STAGE_SEGMENTS
+            ],
+            generation_fallback_reason=None,
+        )
+        try:
+            result = fast_video_pipeline.run_balanced_pipeline(
+                task_id,
+                params,
+                downloaded_videos,
+                segment_timeline,
+                audio_file,
+                subtitle_path,
+                resume_artifacts=resume_artifacts,
+                checkpoint=partial(checkpoint_or_pause, task_id),
+                bgm_file=local_bgm_file,
+                loop_bgm=bool(local_bgm_file),
+                prepare_bgm=prepare_bgm,
+            )
+            warnings.extend(
+                {"code": "balanced_notice", "reason": reason}
+                for reason in result.warnings
+            )
+            sm.state.patch_task(
+                task_id,
+                generation_mode_actual="balanced",
+                generation_encoder_actual=result.codec,
+                generation_stage_label="完成",
+                generation_block_reason=None,
+                generation_fallback_reason=None,
+            )
+            return [result.final_video], [result.combined_video], warnings
+        except (fast_video.FastVideoUnavailable, fast_video.FastVideoEncodeError) as exc:
+            logger.warning(
+                "balanced video path unavailable; task requires user action: "
+                f"task_id={task_id}, reason={exc.reason_code}"
+            )
+            block_generation_mode(
+                task_id,
+                reason_code=exc.reason_code,
+                stage=const.PIPELINE_STAGE_SEGMENTS,
+                progress=50,
+            )
+
+    sm.state.patch_task(
+        task_id,
+        generation_mode_actual="compatibility",
+        generation_stage_label="兼容模式合成",
+        generation_block_reason=None,
+        generation_fallback_reason=None,
+    )
     # 多视频生成默认会打散素材以增加差异；但“按文案顺序匹配素材”追求的是
     # 时间线稳定性和可解释性，所以开启后所有输出都使用顺序拼接。
-    if params.match_materials_to_script:
+    if params.match_materials_to_script or getattr(params, "script_segments", None):
         video_concat_mode = VideoConcatMode.sequential
     elif params.video_count == 1:
         video_concat_mode = params.video_concat_mode
@@ -894,7 +1663,7 @@ def generate_final_videos(
     video_transition_mode = params.video_transition_mode
 
     _progress = 50
-    for i in range(params.video_count):
+    for i in range(len(final_video_paths), params.video_count):
         index = i + 1
         combined_video_path = path.join(
             utils.task_dir(task_id), f"combined-{index}.mp4"
@@ -910,6 +1679,24 @@ def generate_final_videos(
                 output_path=combined_video_path,
                 zoom=params.storyboard_project["preset"]["zoom"],
                 threads=params.n_threads,
+            )
+        elif (
+            params.video_source == "local"
+            and segment_timeline is not None
+        ):
+            video.combine_videos_with_timeline(
+                combined_video_path=combined_video_path,
+                video_paths=downloaded_videos,
+                timeline=segment_timeline,
+                audio_file=audio_file,
+                video_aspect=params.video_aspect,
+                video_fit_mode=params.video_fit_mode,
+                visual_background_mode=params.visual_background_mode,
+                visual_position=params.visual_position,
+                image_motion_mode=params.image_motion_mode,
+                image_zoom_strength=params.image_zoom_strength,
+                threads=params.n_threads,
+                clip_speed=params.video_clip_speed,
             )
         else:
             video.combine_videos(
@@ -928,7 +1715,7 @@ def generate_final_videos(
             )
 
         _progress += 50 / params.video_count / 2
-        sm.state.update_task(task_id, progress=_progress)
+        sm.state.patch_task(task_id, progress=_progress)
 
         final_video_path = path.join(utils.task_dir(task_id), f"final-{index}.mp4")
 
@@ -943,23 +1730,26 @@ def generate_final_videos(
                 utils.task_dir(task_id),
                 (f"{params.bgm_type}-bgm-{index}{video_music_provider['suffix']}"),
             )
-            try:
-                service.generate_bgm(
-                    video_path=combined_video_path,
-                    output_path=generated_bgm_path,
-                    video_duration=audio_duration,
-                    prompt=_get_video_music_prompt(params),
-                )
-                bgm_file_override = generated_bgm_path
-            except video_music_provider["error_type"] as exc:
-                # 视频、旁白和字幕都已生成时，第三方配乐临时失败不应浪费整条
-                # 任务。当前视频明确禁用 BGM，并把降级结果返回 WebUI 提醒用户。
-                logger.warning(
-                    f"{display_name} BGM generation failed: task_id={task_id}, "
-                    f"video_index={index}, error={exc}"
-                )
-                bgm_file_override = ""
-                warnings.append({"code": warning_code, "video_index": index})
+            if prepared_provider_bgm and path.isfile(prepared_provider_bgm):
+                bgm_file_override = prepared_provider_bgm
+            else:
+                try:
+                    service.generate_bgm(
+                        video_path=combined_video_path,
+                        output_path=generated_bgm_path,
+                        video_duration=audio_duration,
+                        prompt=_get_video_music_prompt(params),
+                    )
+                    bgm_file_override = generated_bgm_path
+                except video_music_provider["error_type"] as exc:
+                    # 视频、旁白和字幕都已生成时，第三方配乐临时失败不应浪费整条
+                    # 任务。当前视频明确禁用 BGM，并把降级结果返回 WebUI 提醒用户。
+                    logger.warning(
+                        f"{display_name} BGM generation failed: task_id={task_id}, "
+                        f"video_index={index}, error={exc}"
+                    )
+                    bgm_file_override = ""
+                    warnings.append({"code": warning_code, "video_index": index})
 
         logger.info(f"\n\n## generating video: {index} => {final_video_path}")
         bgm_mix_succeeded = video.generate_video(
@@ -986,10 +1776,21 @@ def generate_final_videos(
             )
 
         _progress += 50 / params.video_count / 2
-        sm.state.update_task(task_id, progress=_progress)
+        sm.state.patch_task(task_id, progress=_progress)
 
         final_video_paths.append(final_video_path)
         combined_video_paths.append(combined_video_path)
+        checkpoint_or_pause(
+            task_id,
+            stage=const.PIPELINE_STAGE_MATERIALS,
+            progress=min(98, int(_progress)),
+            artifacts={
+                "materials": downloaded_videos,
+                "partial_videos": final_video_paths,
+                "partial_combined_videos": combined_video_paths,
+                "partial_warnings": warnings,
+            },
+        )
 
     return final_video_paths, combined_video_paths, warnings
 
@@ -1341,9 +2142,20 @@ def _run_pipeline(
     voice_preview: dict | None = None,
     loomloom_video_request: loomloom.LoomLoomConfirmedVideoRequest | None = None,
     allow_server_file_input: bool = False,
+    resume_from_checkpoint: bool = False,
+    retry_estimated_alignment: bool = False,
 ):
     logger.info(f"start task: {task_id}, stop_at: {stop_at}")
-    sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=5)
+    existing_task = sm.state.get_task(task_id)
+    if existing_task:
+        if existing_task.get("state") != const.TASK_STATE_PAUSE_REQUESTED:
+            sm.state.patch_task(
+                task_id,
+                state=const.TASK_STATE_PROCESSING,
+                progress=max(5, int(existing_task.get("progress", 0) or 0)),
+            )
+    else:
+        sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=5)
 
     if getattr(params, "storyboard_project", None) is not None:
         from app.services import storyboard
@@ -1462,62 +2274,89 @@ def _run_pipeline(
             "in config.toml to a working ffmpeg executable",
         )
 
-    # 1. Generate script
-    video_script = generate_script(task_id, params)
-    if not video_script or "Error: " in video_script:
-        error = (
-            video_script.removeprefix("Error: ").strip()
-            if isinstance(video_script, str) and "Error: " in video_script
-            else "failed to generate video script"
-        )
-        return _mark_task_failed(task_id, "script", error)
+    # Checkpoints are deliberately opt-in.  New submissions use unique ids in
+    # normal operation, but an explicit flag also prevents a reused id (tests,
+    # CLI callers, or a recovered database) from silently inheriting stale work.
+    resume = _read_resume_artifacts(task_id, params) if resume_from_checkpoint else {}
 
-    sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=10)
-
+    # 1. Generate or restore script.
+    video_script = resume.get("video_script")
+    if not video_script:
+        video_script = generate_script(task_id, params)
+        if not video_script or "Error: " in video_script:
+            error = (
+                video_script.removeprefix("Error: ").strip()
+                if isinstance(video_script, str) and "Error: " in video_script
+                else "failed to generate video script"
+            )
+            return _mark_task_failed(task_id, "script", error)
+    checkpoint_or_pause(
+        task_id,
+        stage=const.PIPELINE_STAGE_SCRIPT,
+        progress=10,
+        artifacts={"video_script": video_script},
+    )
     if stop_at == "script":
         sm.state.update_task(
             task_id, state=const.TASK_STATE_COMPLETE, progress=100, script=video_script
         )
         return {"script": video_script}
 
-    # 2. Generate terms
-    video_terms = ""
-    if params.video_source != "local":
-        video_terms = generate_terms(task_id, params, video_script)
-        if not video_terms:
-            return _mark_task_failed(
-                task_id,
-                "terms",
-                "failed to generate video search terms",
-            )
-
-    save_script_data(task_id, video_script, video_terms, params)
-
+    # 2. Generate or restore search terms.
+    if _stage_at_least(resume.get("stage", ""), const.PIPELINE_STAGE_TERMS):
+        video_terms = resume.get("video_terms", [])
+    else:
+        video_terms = []
+        if params.video_source != "local":
+            video_terms = generate_terms(task_id, params, video_script)
+            if not video_terms:
+                return _mark_task_failed(
+                    task_id,
+                    "terms",
+                    "failed to generate video search terms",
+                )
+        save_script_data(task_id, video_script, video_terms, params)
+    checkpoint_or_pause(
+        task_id,
+        stage=const.PIPELINE_STAGE_TERMS,
+        progress=20,
+        artifacts={"video_script": video_script, "video_terms": video_terms},
+    )
     if stop_at == "terms":
         sm.state.update_task(
             task_id, state=const.TASK_STATE_COMPLETE, progress=100, terms=video_terms
         )
         return {"script": video_script, "terms": video_terms}
 
-    sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=20)
-
-    # 3. Generate audio
-    audio_file, audio_duration, sub_maker = generate_audio(
-        task_id,
-        params,
-        video_script,
-        voice_preview=voice_preview,
-        allow_server_file_input=allow_server_file_input,
-    )
-    if not audio_file:
-        return _mark_task_failed(
+    # 3. Generate or restore narration.
+    if _stage_at_least(resume.get("stage", ""), const.PIPELINE_STAGE_AUDIO):
+        audio_file = resume["audio_file"]
+        audio_duration = resume["audio_duration"]
+        sub_maker = voice.restore_sub_maker(resume.get("sub_maker"))
+    else:
+        audio_file, audio_duration, sub_maker = generate_audio(
             task_id,
-            "audio",
-            "failed to prepare narration audio",
+            params,
+            video_script,
+            voice_preview=voice_preview,
+            allow_server_file_input=allow_server_file_input,
         )
-
-    sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=30)
-
+        if not audio_file:
+            return _mark_task_failed(
+                task_id,
+                "audio",
+                "failed to prepare narration audio",
+            )
+    checkpoint_or_pause(
+        task_id,
+        stage=const.PIPELINE_STAGE_AUDIO,
+        progress=30,
+        artifacts={
+            "audio_file": audio_file,
+            "audio_duration": audio_duration,
+            "sub_maker": voice.serialize_sub_maker(sub_maker),
+        },
+    )
     if stop_at == "audio":
         sm.state.update_task(
             task_id,
@@ -1527,11 +2366,40 @@ def _run_pipeline(
         )
         return {"audio_file": audio_file, "audio_duration": audio_duration}
 
-    # 4. Generate subtitle
-    subtitle_path = generate_subtitle(
-        task_id, params, video_script, sub_maker, audio_file
+    # 4. Generate or restore subtitles.
+    smart_timeline_required = _should_use_smart_fish_alignment(
+        params, _configured_subtitle_provider(params)
     )
-
+    alignment_result = None
+    subtitle_path_hint = path.join(utils.task_dir(task_id), "subtitle.srt")
+    alignment_progress = _subtitle_chunk_progress_callback(
+        task_id, audio_file, audio_duration, subtitle_path_hint
+    )
+    if _stage_at_least(resume.get("stage", ""), const.PIPELINE_STAGE_SUBTITLE):
+        subtitle_path = resume.get("subtitle_path", "")
+    else:
+        if smart_timeline_required:
+            subtitle_result = generate_subtitle(
+                task_id,
+                params,
+                video_script,
+                sub_maker,
+                audio_file,
+                return_alignment=True,
+                progress_callback=alignment_progress,
+                retry_estimated_alignment=retry_estimated_alignment,
+            )
+            subtitle_path, alignment_result = subtitle_result
+        else:
+            subtitle_path = generate_subtitle(
+                task_id, params, video_script, sub_maker, audio_file
+            )
+    checkpoint_or_pause(
+        task_id,
+        stage=const.PIPELINE_STAGE_SUBTITLE,
+        progress=40,
+        artifacts={"subtitle_path": subtitle_path},
+    )
     if stop_at == "subtitle":
         sm.state.update_task(
             task_id,
@@ -1541,23 +2409,128 @@ def _run_pipeline(
         )
         return {"subtitle_path": subtitle_path}
 
-    sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=40)
-
-    # 5. Get video materials
-    downloaded_videos = get_video_materials(
-        task_id,
-        params,
-        video_terms,
-        audio_duration,
-        loomloom_video_request=loomloom_video_request,
-    )
-    if not downloaded_videos:
-        return _mark_task_failed(
+    # 5. Establish one canonical audio-grounded timeline before any visual work.
+    pipeline_warnings = []
+    canonical_segment_timeline = None
+    subtitle_alignment_summary = resume.get("subtitle_alignment_summary")
+    if _stage_at_least(resume.get("stage", ""), const.PIPELINE_STAGE_TIMELINE):
+        timeline_mode = resume.get("timeline_mode", "legacy")
+        segment_timeline_path = resume.get("segment_timeline_path", "")
+        if timeline_mode in {"precise", "hybrid"}:
+            canonical_segment_timeline = task_artifacts.read_segment_timeline(
+                task_id,
+                expected_audio_sha256=_sha256_file(audio_file),
+                expected_script_sha256=hashlib.sha256(
+                    video_script.encode("utf-8")
+                ).hexdigest(),
+            )
+        if resume.get("timeline_warning"):
+            pipeline_warnings.append(resume["timeline_warning"])
+    elif smart_timeline_required:
+        timeline_result = prepare_segment_timeline(
             task_id,
-            "materials",
-            "failed to prepare video materials",
+            params,
+            video_script,
+            audio_file,
+            audio_duration,
+            subtitle_path,
+            alignment_result,
+            progress_callback=alignment_progress,
+            retry_estimated_alignment=retry_estimated_alignment,
         )
+        timeline_mode = timeline_result["mode"]
+        if timeline_mode == "required":
+            return _mark_alignment_required(
+                task_id,
+                reason=timeline_result["failure_reason"],
+                audio_file=audio_file,
+                subtitle_path=subtitle_path,
+            )
+        segment_timeline_path = timeline_result.get("path", "")
+        canonical_segment_timeline = timeline_result.get("timeline")
+        subtitle_alignment_summary = timeline_result.get(
+            "subtitle_alignment_summary"
+        )
+        if timeline_result.get("warning"):
+            pipeline_warnings.append(timeline_result["warning"])
+    else:
+        timeline_mode = "legacy"
+        segment_timeline_path = ""
+    checkpoint_or_pause(
+        task_id,
+        stage=const.PIPELINE_STAGE_TIMELINE,
+        progress=45,
+        artifacts={
+            "segment_timeline_path": segment_timeline_path,
+            "timeline_mode": timeline_mode,
+            "timeline_warning": pipeline_warnings[0] if pipeline_warnings else None,
+            "subtitle_alignment_summary": subtitle_alignment_summary,
+        },
+    )
+    if stop_at == "timeline":
+        sm.state.update_task(
+            task_id,
+            state=const.TASK_STATE_COMPLETE,
+            progress=100,
+            segment_timeline_path=segment_timeline_path,
+            timeline_mode=timeline_mode,
+        )
+        return {
+            "segment_timeline_path": segment_timeline_path,
+            "timeline_mode": timeline_mode,
+        }
 
+    # 6. Get or restore video materials.
+    if _stage_at_least(resume.get("stage", ""), const.PIPELINE_STAGE_MATERIALS):
+        downloaded_videos = resume["materials"]
+    else:
+        raw_local_paths = [
+            str(item.url) for item in (getattr(params, "video_materials", None) or [])
+        ]
+        requested_mode = getattr(params, "video_generation_mode", "balanced")
+        preserve_local_images = False
+        if stop_at == "video" and requested_mode == "balanced":
+            static_eligible, static_reason = balanced_static_preflight(
+                params, raw_local_paths
+            )
+            if not static_eligible:
+                block_generation_mode(
+                    task_id,
+                    reason_code=static_reason,
+                    stage=const.PIPELINE_STAGE_TIMELINE,
+                    progress=45,
+                )
+            timeline_eligible, timeline_reason = is_balanced_pipeline_eligible(
+                params, raw_local_paths, canonical_segment_timeline
+            )
+            if not timeline_eligible:
+                block_generation_mode(
+                    task_id,
+                    reason_code=timeline_reason,
+                    stage=const.PIPELINE_STAGE_TIMELINE,
+                    progress=45,
+                )
+            preserve_local_images = True
+        downloaded_videos = get_video_materials(
+            task_id,
+            params,
+            video_terms,
+            audio_duration,
+            loomloom_video_request=loomloom_video_request,
+            preserve_local_images=preserve_local_images,
+        )
+        if not downloaded_videos:
+            return _mark_task_failed(
+                task_id,
+                "materials",
+                "failed to prepare video materials",
+            )
+    checkpoint_or_pause(
+        task_id,
+        stage=const.PIPELINE_STAGE_MATERIALS,
+        progress=50,
+        artifacts={"materials": downloaded_videos},
+    )
     if stop_at == "materials":
         sm.state.update_task(
             task_id,
@@ -1567,24 +2540,35 @@ def _run_pipeline(
         )
         return {"materials": downloaded_videos}
 
-    sm.state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=50)
-
     # 仅完整视频生成流程才需要处理视频拼接模式；
     # 这样可以避免 /subtitle 和 /audio 这类请求访问不存在的字段。
     if type(params.video_concat_mode) is str:
         params.video_concat_mode = VideoConcatMode(params.video_concat_mode)
 
-    # 6. Generate final videos
-    final_video_paths, combined_video_paths, generation_warnings = (
-        generate_final_videos(
-            task_id,
-            params,
-            downloaded_videos,
-            audio_file,
-            subtitle_path,
-            audio_duration,
+    # 7. Generate or restore final videos.
+    if _stage_at_least(resume.get("stage", ""), const.PIPELINE_STAGE_VIDEO):
+        final_video_paths = resume["videos"]
+        combined_video_paths = resume["combined_videos"]
+        generation_warnings = resume.get("warnings", [])
+    else:
+        final_video_kwargs = {}
+        if resume.get("partial_videos") or resume.get("balanced_video"):
+            final_video_kwargs["resume_artifacts"] = resume
+        if canonical_segment_timeline is not None:
+            final_video_kwargs["segment_timeline"] = canonical_segment_timeline
+        final_video_paths, combined_video_paths, generation_warnings = (
+            generate_final_videos(
+                task_id,
+                params,
+                downloaded_videos,
+                audio_file,
+                subtitle_path,
+                audio_duration,
+                **final_video_kwargs,
+            )
         )
-    )
+    generation_warnings = list(generation_warnings or [])
+    generation_warnings = pipeline_warnings + generation_warnings
 
     if not final_video_paths:
         return _mark_task_failed(
@@ -1592,6 +2576,32 @@ def _run_pipeline(
             "video",
             "failed to generate final video",
         )
+    checkpoint_or_pause(
+        task_id,
+        stage=const.PIPELINE_STAGE_VIDEO,
+        progress=99,
+        artifacts={
+            "videos": final_video_paths,
+            "combined_videos": combined_video_paths,
+            "warnings": generation_warnings,
+            "generation_mode_actual": (
+                (sm.state.get_task(task_id) or {}).get("generation_mode_actual")
+            ),
+            "generation_mode_requested": getattr(
+                params, "video_generation_mode", "balanced"
+            ),
+            "generation_encoder_actual": (
+                (sm.state.get_task(task_id) or {}).get("generation_encoder_actual")
+            ),
+            "generation_block_reason": (
+                (sm.state.get_task(task_id) or {}).get("generation_block_reason")
+            ),
+            "generation_stage_label": "完成",
+            "generation_fallback_reason": (
+                (sm.state.get_task(task_id) or {}).get("generation_fallback_reason")
+            ),
+        },
+    )
 
     logger.success(
         f"task {task_id} finished, generated {len(final_video_paths)} videos."
@@ -1614,6 +2624,7 @@ def _run_pipeline(
         )
     cross_post_state = const.CROSS_POST_STATE_PENDING if should_cross_post else None
 
+    generation_state = sm.state.get_task(task_id) or {}
     kwargs = {
         "videos": final_video_paths,
         "combined_videos": combined_video_paths,
@@ -1628,6 +2639,20 @@ def _run_pipeline(
         "cross_post_error": None,
         "cross_post_owner": _cross_post_process_owner if should_cross_post else None,
         "warnings": generation_warnings or None,
+        "generation_mode_actual": generation_state.get("generation_mode_actual"),
+        "generation_mode_requested": getattr(
+            params, "video_generation_mode", "balanced"
+        ),
+        "generation_encoder_actual": generation_state.get(
+            "generation_encoder_actual"
+        ),
+        "generation_block_reason": generation_state.get(
+            "generation_block_reason"
+        ),
+        "generation_stage_label": "完成",
+        "generation_fallback_reason": generation_state.get(
+            "generation_fallback_reason"
+        ),
     }
     sm.state.update_task(
         task_id, state=const.TASK_STATE_COMPLETE, progress=100, **kwargs
@@ -1661,6 +2686,8 @@ def start(
     voice_preview: dict | None = None,
     loomloom_video_request: loomloom.LoomLoomConfirmedVideoRequest | None = None,
     allow_server_file_input: bool = False,
+    resume_from_checkpoint: bool = False,
+    retry_estimated_alignment: bool = False,
 ):
     """
     执行任务流水线，并确保未预期异常也会转换成可查询的失败状态。
@@ -1676,7 +2703,11 @@ def start(
             voice_preview=voice_preview,
             loomloom_video_request=loomloom_video_request,
             allow_server_file_input=allow_server_file_input,
+            resume_from_checkpoint=resume_from_checkpoint,
+            retry_estimated_alignment=retry_estimated_alignment,
         )
+    except (TaskPaused, GenerationModeBlocked):
+        raise
     except Exception as exc:
         logger.exception(
             f"unexpected task pipeline failure, task_id: {task_id}, error: {exc}"

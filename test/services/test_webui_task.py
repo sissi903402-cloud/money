@@ -14,12 +14,311 @@ from loguru import logger
 
 from app.models import const
 from app.models.schema import VideoParams
-from app.services import webui_task
+from app.services import task_artifacts, webui_task
+from app.services.state import MemoryState
 from app.utils import logging_utils
 
 
 ROOT_DIR = Path(__file__).parent.parent.parent
 WEBUI_MAIN = ROOT_DIR / "webui" / "Main.py"
+
+
+def test_request_pause_removes_queued_task_and_marks_it_paused():
+    state = MemoryState()
+    task_id = "queued-pause"
+    state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=0)
+    with webui_task._generation_registry_lock:
+        webui_task._scheduled_task_ids.add(task_id)
+        webui_task._running_task_ids.discard(task_id)
+    try:
+        with patch.object(webui_task.sm, "state", state), patch.object(
+            webui_task._task_manager,
+            "remove_queued_task",
+            return_value={"kwargs": {"task_id": task_id}},
+        ) as remove:
+            result = webui_task.request_pause(task_id)
+
+        assert result == "paused"
+        assert state.get_task(task_id)["state"] == const.TASK_STATE_PAUSED
+        remove.assert_called_once_with(task_id)
+        assert not webui_task.is_task_scheduled(task_id)
+    finally:
+        with webui_task._generation_registry_lock:
+            webui_task._scheduled_task_ids.discard(task_id)
+            webui_task._running_task_ids.discard(task_id)
+
+
+def test_request_pause_running_task_sets_non_destructive_request_flag():
+    state = MemoryState()
+    task_id = "running-pause"
+    state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=30)
+    with webui_task._generation_registry_lock:
+        webui_task._scheduled_task_ids.add(task_id)
+        webui_task._running_task_ids.add(task_id)
+    try:
+        with patch.object(webui_task.sm, "state", state):
+            assert webui_task.request_pause(task_id) == "pause_requested"
+        saved = state.get_task(task_id)
+        assert saved["state"] == const.TASK_STATE_PROCESSING
+        assert saved["pause_requested"] is True
+    finally:
+        with webui_task._generation_registry_lock:
+            webui_task._scheduled_task_ids.discard(task_id)
+            webui_task._running_task_ids.discard(task_id)
+
+
+def test_request_pause_completed_task_does_not_reopen_it():
+    state = MemoryState()
+    state.update_task("finished", state=const.TASK_STATE_COMPLETE, progress=100)
+    with patch.object(webui_task.sm, "state", state):
+        assert webui_task.request_pause("finished") == "complete"
+    assert state.get_task("finished")["state"] == const.TASK_STATE_COMPLETE
+
+
+def test_paused_worker_releases_scheduling_registry_without_marking_failure():
+    state = MemoryState()
+    task_id = "worker-paused"
+    state.update_task(task_id, state=const.TASK_STATE_PAUSED, progress=30)
+    with webui_task._generation_registry_lock:
+        webui_task._scheduled_task_ids.add(task_id)
+    with patch.object(webui_task.sm, "state", state), patch.object(
+        webui_task.tm, "start", side_effect=webui_task.tm.TaskPaused("audio")
+    ), patch.object(
+        webui_task.config, "runtime_config_lock", return_value=nullcontext()
+    ):
+        result = webui_task._run_generation(
+            task_id,
+            VideoParams(video_subject="pause"),
+            capture_logs=False,
+        )
+
+    assert result["state"] == const.TASK_STATE_PAUSED
+    assert state.get_task(task_id)["state"] == const.TASK_STATE_PAUSED
+    assert not webui_task.is_task_scheduled(task_id)
+
+
+def test_resume_generation_rebuilds_request_from_disk_after_registry_loss(tmp_path):
+    state = MemoryState()
+    task_id = "resume-after-restart"
+    state.update_task(task_id, state=const.TASK_STATE_PAUSED, progress=40)
+    params = VideoParams(video_subject="saved request")
+    with patch.object(task_artifacts.utils, "task_dir", return_value=str(tmp_path)):
+        task_artifacts.write_task_request(task_id, params)
+        with webui_task._generation_registry_lock:
+            webui_task._scheduled_task_ids.clear()
+            webui_task._running_task_ids.clear()
+        with patch.object(webui_task.sm, "state", state), patch.object(
+            webui_task.task_artifacts,
+            "read_task_request",
+            wraps=task_artifacts.read_task_request,
+        ), patch.object(webui_task, "submit_generation") as submit:
+            webui_task.resume_generation(task_id)
+
+    submit.assert_called_once()
+    assert submit.call_args.args[:2] == (task_id, params)
+    assert submit.call_args.kwargs["resume_from_checkpoint"] is True
+
+
+def test_resume_generation_retries_failed_task_from_saved_checkpoint(tmp_path):
+    state = MemoryState()
+    task_id = "retry-failed-from-checkpoint"
+    state.update_task(
+        task_id,
+        state=const.TASK_STATE_FAILED,
+        progress=40,
+        failed_stage="materials",
+    )
+    params = VideoParams(video_subject="retry saved request")
+    with patch.object(task_artifacts.utils, "task_dir", return_value=str(tmp_path)):
+        task_artifacts.write_task_request(task_id, params)
+        with patch.object(webui_task.sm, "state", state), patch.object(
+            webui_task, "submit_generation"
+        ) as submit:
+            webui_task.resume_generation(task_id)
+
+    submit.assert_called_once()
+    assert submit.call_args.args[:2] == (task_id, params)
+    assert submit.call_args.kwargs["resume_from_checkpoint"] is True
+
+
+def test_resume_generation_retries_alignment_required_task(tmp_path):
+    state = MemoryState()
+    task_id = "retry-alignment-from-checkpoint"
+    state.update_task(
+        task_id,
+        state=const.TASK_STATE_ALIGNMENT_REQUIRED,
+        progress=45,
+        pipeline_stage=const.PIPELINE_STAGE_SUBTITLE,
+        action_required="retry_alignment",
+    )
+    params = VideoParams(video_subject="retry alignment")
+    with patch.object(task_artifacts.utils, "task_dir", return_value=str(tmp_path)):
+        task_artifacts.write_task_request(task_id, params)
+        with patch.object(webui_task.sm, "state", state), patch.object(
+            webui_task, "submit_generation"
+        ) as submit:
+            webui_task.resume_generation(task_id)
+
+    submit.assert_called_once()
+    assert submit.call_args.kwargs["resume_from_checkpoint"] is True
+
+
+def test_resume_generation_recovers_missing_runtime_state_from_disk(tmp_path):
+    state = MemoryState()
+    task_id = "resume-after-process-restart"
+    params = VideoParams(video_subject="durable recovery")
+    with patch.object(task_artifacts.utils, "task_dir", return_value=str(tmp_path)):
+        task_artifacts.write_task_request(task_id, params)
+        task_artifacts.write_pipeline_checkpoint(
+            task_id,
+            stage=const.PIPELINE_STAGE_SUBTITLE,
+            artifacts={"video_script": "durable recovery"},
+        )
+        with patch.object(webui_task.sm, "state", state), patch.object(
+            webui_task, "submit_generation"
+        ) as submit:
+            webui_task.resume_generation(task_id)
+
+    submit.assert_called_once()
+    assert submit.call_args.kwargs["resume_from_checkpoint"] is True
+
+
+def test_resume_generation_requires_snapshot_and_fresh_paid_confirmation(tmp_path):
+    state = MemoryState()
+    missing_id = "missing-snapshot"
+    paid_id = "paid-resume"
+    non_loom_paid_id = "grok-paid-resume"
+    state.update_task(missing_id, state=const.TASK_STATE_PAUSED, progress=20)
+    state.update_task(paid_id, state=const.TASK_STATE_PAUSED, progress=40)
+    state.update_task(
+        non_loom_paid_id, state=const.TASK_STATE_PAUSED, progress=40
+    )
+    with patch.object(task_artifacts.utils, "task_dir", return_value=str(tmp_path)):
+        with patch.object(webui_task.sm, "state", state):
+            with pytest.raises(ValueError, match="saved request"):
+                webui_task.resume_generation(missing_id)
+
+        task_artifacts.write_task_request(
+            paid_id,
+            VideoParams(video_subject="paid", video_source="loomloom"),
+        )
+        task_artifacts.write_task_request(
+            non_loom_paid_id,
+            VideoParams(video_subject="paid", video_source="grok"),
+        )
+        with patch.object(webui_task.sm, "state", state), patch.object(
+            webui_task, "submit_generation"
+        ) as submit:
+            with pytest.raises(ValueError, match="confirmation"):
+                webui_task.resume_generation(paid_id)
+            with pytest.raises(ValueError, match="confirmation"):
+                webui_task.resume_generation(non_loom_paid_id)
+
+    submit.assert_not_called()
+    assert state.get_task(paid_id)["state"] == const.TASK_STATE_PAUSED
+    assert "confirmation" in state.get_task(paid_id)["resume_error"]
+
+
+def test_duplicate_submission_is_idempotent_while_task_is_scheduled(tmp_path):
+    task_id = "duplicate-scheduled"
+    params = VideoParams(video_subject="one worker only")
+    with patch.object(task_artifacts.utils, "task_dir", return_value=str(tmp_path)), \
+         patch.object(webui_task._task_manager, "add_task") as add_task:
+        webui_task.submit_generation(task_id, params, capture_logs=False)
+        webui_task.submit_generation(task_id, params, capture_logs=False)
+        saved_params = task_artifacts.read_task_request(task_id)["params"]
+
+    assert add_task.call_count == 1
+    assert saved_params == params
+    with webui_task._generation_registry_lock:
+        webui_task._scheduled_task_ids.discard(task_id)
+        webui_task._running_task_ids.discard(task_id)
+    webui_task.sm.state.delete_task(task_id)
+
+
+def test_regenerated_submission_records_source_and_request_snapshot(tmp_path):
+    task_id = "regenerated-state-metadata"
+    state = MemoryState()
+
+    def task_dir(_task_id=None):
+        tmp_path.mkdir(parents=True, exist_ok=True)
+        return str(tmp_path)
+
+    with patch.object(task_artifacts.utils, "task_dir", side_effect=task_dir), \
+         patch.object(webui_task.sm, "state", state), \
+         patch.object(webui_task._task_manager, "add_task"):
+        webui_task.submit_generation(
+            task_id,
+            VideoParams(video_subject="edited copy"),
+            capture_logs=False,
+            source_task_id="original-task",
+        )
+
+    saved = state.get_task(task_id)
+    assert saved["source_task_id"] == "original-task"
+    assert Path(saved["request_snapshot"]).name == "task-request.json"
+    with webui_task._generation_registry_lock:
+        webui_task._scheduled_task_ids.discard(task_id)
+        webui_task._running_task_ids.discard(task_id)
+
+
+def test_safe_pause_releases_worker_for_next_task_then_resumes(tmp_path):
+    state = MemoryState()
+    first_id = "smoke-first"
+    second_id = "smoke-second"
+    first_started = threading.Event()
+    allow_boundary = threading.Event()
+    second_completed = threading.Event()
+    first_resumed = threading.Event()
+
+    def task_dir(task_id=None):
+        target = tmp_path / str(task_id) if task_id else tmp_path
+        target.mkdir(parents=True, exist_ok=True)
+        return str(target)
+
+    def controlled_start(*, task_id, resume_from_checkpoint=False, **_kwargs):
+        if task_id == first_id and not resume_from_checkpoint:
+            first_started.set()
+            assert allow_boundary.wait(timeout=3)
+            webui_task.tm.checkpoint_or_pause(
+                task_id,
+                stage=const.PIPELINE_STAGE_SCRIPT,
+                progress=10,
+                artifacts={"video_script": "saved"},
+            )
+        elif task_id == first_id:
+            state.update_task(
+                task_id, state=const.TASK_STATE_COMPLETE, progress=100
+            )
+            first_resumed.set()
+        else:
+            state.update_task(
+                task_id, state=const.TASK_STATE_COMPLETE, progress=100
+            )
+            second_completed.set()
+        return state.get_task(task_id)
+
+    with patch.object(task_artifacts.utils, "task_dir", side_effect=task_dir), \
+         patch.object(webui_task.sm, "state", state), \
+         patch.object(webui_task.tm, "start", side_effect=controlled_start), \
+         patch.object(webui_task.config, "runtime_config_lock", return_value=nullcontext()):
+        webui_task.submit_generation(
+            first_id, VideoParams(video_subject="first"), capture_logs=False
+        )
+        assert first_started.wait(timeout=2)
+        webui_task.submit_generation(
+            second_id, VideoParams(video_subject="second"), capture_logs=False
+        )
+        assert webui_task.request_pause(first_id) == "pause_requested"
+        allow_boundary.set()
+
+        assert second_completed.wait(timeout=3)
+        assert state.get_task(first_id)["state"] == const.TASK_STATE_PAUSED
+        assert state.get_task(second_id)["state"] == const.TASK_STATE_COMPLETE
+
+        webui_task.resume_generation(first_id)
+        assert first_resumed.wait(timeout=3)
+        assert state.get_task(first_id)["state"] == const.TASK_STATE_COMPLETE
 
 
 def _attribute_name(node):
@@ -192,6 +491,9 @@ def test_completed_task_renders_subject_named_video_download(
         def download_button(self, label, data, **kwargs):
             self.downloads.append((label, data.read(), kwargs))
 
+        def button(self, _label, **_kwargs):
+            return False
+
         def success(self, _message):
             pass
 
@@ -217,6 +519,7 @@ def test_completed_task_renders_subject_named_video_download(
         "st": fake_st,
         "tr": lambda key: key,
         "_render_generation_logs": lambda _task_id: None,
+        "_render_task_regenerate_action": lambda *_args, **_kwargs: False,
     }
     module = ast.fix_missing_locations(ast.Module(body=selected_nodes, type_ignores=[]))
     exec(compile(module, str(WEBUI_MAIN), "exec"), namespace)
@@ -463,9 +766,23 @@ def test_generation_submit_skips_duplicate_config_save():
         )
     )
     assert isinstance(submitted_assignment.value, ast.Call)
+    # The complete-video workspace now routes single and batch entry modes.
+    # Its single-task branch still delegates the actual submission to the
+    # non-blocking generation controls.
     assert _attribute_name(submitted_assignment.value.func) == (
-        "_render_generation_controls"
+        "_render_complete_video_workspace"
     )
+    workspace = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_render_complete_video_workspace"
+    )
+    assert "_render_generation_controls" in {
+        _attribute_name(node.func)
+        for node in ast.walk(workspace)
+        if isinstance(node, ast.Call)
+    }
 
     guarded_save = next(
         node

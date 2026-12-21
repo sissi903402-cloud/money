@@ -1,4 +1,5 @@
 import json
+import threading
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -11,6 +12,14 @@ from app.services import task as task_service
 
 
 class TestInMemoryTaskManager(unittest.TestCase):
+    @staticmethod
+    def _queued_task(task_id):
+        return {
+            "func": len,
+            "args": (),
+            "kwargs": {"task_id": task_id},
+        }
+
     def test_queue_operations_preserve_task_payload(self):
         """内存队列应保持函数、位置参数和关键字参数，不得改变任务内容。"""
         manager = InMemoryTaskManager(max_concurrent_tasks=1, max_queued_tasks=2)
@@ -137,6 +146,55 @@ class TestInMemoryTaskManager(unittest.TestCase):
             kwargs={},
         )
         fake_thread.start.assert_called_once_with()
+
+    def test_remove_queued_task_removes_middle_and_preserves_fifo_order(self):
+        manager = InMemoryTaskManager(max_concurrent_tasks=0, max_queued_tasks=4)
+        for task_id in ("first", "paused", "last"):
+            manager.enqueue(self._queued_task(task_id))
+
+        removed = manager.remove_queued_task("paused")
+
+        self.assertEqual(removed["kwargs"]["task_id"], "paused")
+        self.assertEqual(manager.dequeue()["kwargs"]["task_id"], "first")
+        self.assertEqual(manager.dequeue()["kwargs"]["task_id"], "last")
+        self.assertTrue(manager.is_queue_empty())
+
+    def test_remove_unknown_queued_task_leaves_queue_unchanged(self):
+        manager = InMemoryTaskManager(max_concurrent_tasks=0, max_queued_tasks=2)
+        manager.enqueue(self._queued_task("first"))
+
+        removed = manager.remove_queued_task("missing")
+
+        self.assertIsNone(removed)
+        self.assertEqual(manager.dequeue()["kwargs"]["task_id"], "first")
+
+    def test_remove_queued_task_releases_bounded_queue_capacity(self):
+        manager = InMemoryTaskManager(max_concurrent_tasks=0, max_queued_tasks=1)
+        manager.add_task(len, task_id="paused")
+
+        manager.remove_queued_task("paused")
+        manager.add_task(len, task_id="replacement")
+
+        self.assertEqual(manager.queue_size(), 1)
+        self.assertEqual(manager.dequeue()["kwargs"]["task_id"], "replacement")
+
+    def test_remove_queued_task_waits_for_scheduler_lock(self):
+        manager = InMemoryTaskManager(max_concurrent_tasks=0, max_queued_tasks=1)
+        manager.enqueue(self._queued_task("paused"))
+        finished = threading.Event()
+
+        def remove():
+            manager.remove_queued_task("paused")
+            finished.set()
+
+        with manager.lock:
+            thread = threading.Thread(target=remove)
+            thread.start()
+            self.assertFalse(finished.wait(timeout=0.05))
+
+        thread.join(timeout=1)
+        self.assertTrue(finished.is_set())
+        self.assertTrue(manager.is_queue_empty())
 
 
 class TestRedisTaskManager(unittest.TestCase):

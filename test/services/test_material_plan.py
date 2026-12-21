@@ -4,10 +4,94 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
-from app.services import material_plan
+from app.services import material_plan, segmented_script
 
 
 class TestMaterialPlanService(unittest.TestCase):
+    def test_explicit_script_segments_become_authoritative_material_segments(self):
+        segments = (
+            segmented_script.ScriptSegment(1, "开头", "第一段。"),
+            segmented_script.ScriptSegment(2, "结尾", "第二段。"),
+        )
+
+        result = material_plan.from_script_segments(segments)
+
+        self.assertEqual([item.index for item in result], [1, 2])
+        self.assertEqual([item.title for item in result], ["开头", "结尾"])
+        self.assertEqual([item.text for item in result], ["第一段。", "第二段。"])
+    def test_batch_upload_keeps_requested_shot_count(self):
+        self.assertEqual(
+            material_plan.resolve_batch_shot_count(
+                material_source="grouped_upload",
+                uploaded_material_count=5,
+                requested_shot_count=12,
+            ),
+            12,
+        )
+
+    def test_batch_shot_count_rejects_values_outside_supported_range(self):
+        for requested in (0, 201):
+            with self.subTest(requested=requested):
+                with self.assertRaises(ValueError):
+                    material_plan.resolve_batch_shot_count(
+                        material_source="grouped_upload",
+                        uploaded_material_count=30,
+                        requested_shot_count=requested,
+                    )
+
+    def test_material_pool_reports_missing_exact_and_surplus_counts(self):
+        missing = material_plan.summarize_material_pool(30, 28)
+        exact = material_plan.summarize_material_pool(30, 30)
+        surplus = material_plan.summarize_material_pool(30, 47)
+
+        self.assertEqual(
+            (missing.selected_count, missing.unused_count, missing.missing_count, missing.ready),
+            (28, 0, 2, False),
+        )
+        self.assertEqual(
+            (exact.selected_count, exact.unused_count, exact.missing_count, exact.ready),
+            (30, 0, 0, True),
+        )
+        self.assertEqual(
+            (surplus.selected_count, surplus.unused_count, surplus.missing_count, surplus.ready),
+            (30, 17, 0, True),
+        )
+
+    def test_canonical_segment_signature_is_stable_and_content_sensitive(self):
+        original = (
+            segmented_script.ScriptSegment(1, "开头", "第一段。"),
+            segmented_script.ScriptSegment(2, "结尾", "第二段。"),
+        )
+        identical = tuple(original)
+        changed = (
+            segmented_script.ScriptSegment(1, "开头", "第一段。"),
+            segmented_script.ScriptSegment(2, "结尾", "改过的第二段。"),
+        )
+
+        self.assertEqual(
+            material_plan.canonical_segment_signature(original),
+            material_plan.canonical_segment_signature(identical),
+        )
+        self.assertNotEqual(
+            material_plan.canonical_segment_signature(original),
+            material_plan.canonical_segment_signature(changed),
+        )
+
+    def test_batch_pexels_keeps_each_tasks_requested_shot_count(self):
+        first_task_count = material_plan.resolve_batch_shot_count(
+            material_source="pexels",
+            uploaded_material_count=0,
+            requested_shot_count=3,
+        )
+        second_task_count = material_plan.resolve_batch_shot_count(
+            material_source="pexels",
+            uploaded_material_count=0,
+            requested_shot_count=9,
+        )
+
+        self.assertEqual(first_task_count, 3)
+        self.assertEqual(second_task_count, 9)
+
     def test_specified_shot_count_mode_preserves_cleaned_script_exactly(self):
         script = (
             "第一句介绍产品核心效果。\n第二句补充使用场景。"

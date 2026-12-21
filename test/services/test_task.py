@@ -11,8 +11,14 @@ from uuid import uuid4
 # add project root to python path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
-from app.services import task as tm
+from app.services import task as tm, task_artifacts
+from app.models import const
 from app.models.schema import MaterialInfo, VideoParams
+from app.services.subtitle_alignment import (
+    AlignedCaption,
+    AlignmentReport,
+    AlignmentResult,
+)
 from app.services.state import MemoryState, RedisState
 from app.utils import utils
 
@@ -22,6 +28,41 @@ RUN_INTEGRATION_TESTS = os.environ.get("MPT_RUN_INTEGRATION_TESTS", "").lower() 
     "true",
     "yes",
 }
+
+
+def _alignment_result(*, precise: bool, reason: str = "") -> AlignmentResult:
+    return AlignmentResult(
+        captions=(
+            AlignedCaption("第一段。", 0.0, 1.0, "asr"),
+            AlignedCaption("第二段。", 1.0, 2.0, "asr"),
+        ),
+        report=AlignmentReport(
+            strategy=("asr_forced_alignment" if precise else "pause_weighted_fallback"),
+            elapsed_seconds=0.1,
+            coverage=1.0 if precise else 0.0,
+            cache_hit=False,
+            fallback_reason=reason,
+        ),
+    )
+
+
+def _hybrid_alignment_result() -> AlignmentResult:
+    return AlignmentResult(
+        captions=(
+            AlignedCaption("第一段。", 0.0, 1.0, "asr"),
+            AlignedCaption("第二段。", 1.0, 2.0, "estimated"),
+        ),
+        report=AlignmentReport(
+            strategy="hybrid_chunk_alignment",
+            elapsed_seconds=0.1,
+            coverage=0.5,
+            cache_hit=False,
+            total_chunks=2,
+            precise_chunks=1,
+            estimated_chunks=1,
+            estimated_ranges=((1.0, 2.0),),
+        ),
+    )
 
 
 class TestTaskService(unittest.TestCase):
@@ -34,6 +75,232 @@ class TestTaskService(unittest.TestCase):
     def tearDown(self):
         with tm._cross_post_registry_lock:
             tm._cross_post_futures.clear()
+
+    def test_checkpoint_marks_pause_requested_task_paused_without_failure(self):
+        state = MemoryState()
+        task_id = "pause-at-audio"
+        state.update_task(
+            task_id,
+            state=const.TASK_STATE_PAUSE_REQUESTED,
+            progress=20,
+            video_subject="Keep me",
+        )
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            tm.sm, "state", state
+        ), patch.object(tm.utils, "task_dir", return_value=temp_dir):
+            with self.assertRaises(tm.TaskPaused):
+                tm.checkpoint_or_pause(
+                    task_id,
+                    stage=const.PIPELINE_STAGE_AUDIO,
+                    progress=30,
+                    artifacts={"audio_file": "audio.mp3"},
+                )
+            with patch.object(task_artifacts.utils, "task_dir", return_value=temp_dir):
+                checkpoint = task_artifacts.read_pipeline_checkpoint(task_id)
+
+        saved = state.get_task(task_id)
+        self.assertEqual(saved["state"], const.TASK_STATE_PAUSED)
+        self.assertEqual(saved["progress"], 30)
+        self.assertEqual(saved["pipeline_stage"], const.PIPELINE_STAGE_AUDIO)
+        self.assertEqual(saved["video_subject"], "Keep me")
+        self.assertEqual(checkpoint["artifacts"]["audio_file"], "audio.mp3")
+        self.assertNotIn("failed_stage", saved)
+
+    def test_start_does_not_convert_task_paused_signal_to_failure(self):
+        state = MemoryState()
+        state.update_task(
+            "paused-task", state=const.TASK_STATE_PAUSED, progress=30
+        )
+        with patch.object(tm.sm, "state", state), patch.object(
+            tm, "_run_pipeline", side_effect=tm.TaskPaused("audio")
+        ):
+            with self.assertRaises(tm.TaskPaused):
+                tm.start("paused-task", VideoParams(video_subject="pause"))
+
+        self.assertEqual(
+            state.get_task("paused-task")["state"], const.TASK_STATE_PAUSED
+        )
+
+    def test_late_pause_boundary_does_not_overwrite_completed_task(self):
+        state = MemoryState()
+        task_id = "already-complete"
+        state.update_task(
+            task_id,
+            state=const.TASK_STATE_COMPLETE,
+            progress=100,
+            videos=["final.mp4"],
+        )
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            tm.sm, "state", state
+        ), patch.object(tm.utils, "task_dir", return_value=temp_dir):
+            tm.checkpoint_or_pause(
+                task_id,
+                stage=const.PIPELINE_STAGE_VIDEO,
+                progress=99,
+                artifacts={"videos": ["final.mp4"]},
+            )
+
+        saved = state.get_task(task_id)
+        self.assertEqual(saved["state"], const.TASK_STATE_COMPLETE)
+        self.assertEqual(saved["progress"], 100)
+
+    def test_final_video_pause_resumes_after_last_completed_output(self):
+        state = MemoryState()
+        task_id = "pause-between-final-videos"
+        state.update_task(
+            task_id,
+            state=const.TASK_STATE_PAUSE_REQUESTED,
+            progress=50,
+        )
+        params = VideoParams(video_subject="two outputs", video_count=2)
+        params.bgm_type = "random"
+        generated_outputs = []
+
+        def fake_generate_video(*, output_file, **_kwargs):
+            generated_outputs.append(output_file)
+            return True
+
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            tm.sm, "state", state
+        ), patch.object(tm.utils, "task_dir", return_value=temp_dir), patch.object(
+            tm.video, "combine_videos"
+        ), patch.object(tm.video, "generate_video", side_effect=fake_generate_video):
+            with self.assertRaises(tm.TaskPaused):
+                tm.generate_final_videos(
+                    task_id,
+                    params,
+                    ["material.mp4"],
+                    "audio.mp3",
+                    "subtitle.srt",
+                    4,
+                )
+            with patch.object(task_artifacts.utils, "task_dir", return_value=temp_dir):
+                checkpoint = task_artifacts.read_pipeline_checkpoint(task_id)
+            self.assertEqual(len(generated_outputs), 1)
+            self.assertEqual(len(checkpoint["artifacts"]["partial_videos"]), 1)
+
+            state.patch_task(
+                task_id,
+                state=const.TASK_STATE_PROCESSING,
+                pause_requested=False,
+            )
+            videos, combined, _warnings = tm.generate_final_videos(
+                task_id,
+                params,
+                ["material.mp4"],
+                "audio.mp3",
+                "subtitle.srt",
+                4,
+                resume_artifacts=checkpoint["artifacts"],
+            )
+
+        self.assertEqual(len(generated_outputs), 2)
+        self.assertEqual(len(videos), 2)
+        self.assertEqual(len(combined), 2)
+
+    def test_resume_from_subtitle_checkpoint_skips_completed_stages(self):
+        state = MemoryState()
+        task_id = "resume-after-subtitle"
+        state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=40)
+        params = VideoParams(
+            video_subject="resume",
+            video_script="saved script",
+            video_source="local",
+            subtitle_enabled=True,
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            task_dir = Path(temp_dir)
+            audio = task_dir / "audio.mp3"
+            subtitle = task_dir / "subtitle.srt"
+            material_file = task_dir / "material.mp4"
+            final_file = task_dir / "final-1.mp4"
+            combined_file = task_dir / "combined-1.mp4"
+            for file in (audio, subtitle, material_file, final_file, combined_file):
+                file.write_bytes(b"valid")
+            with patch.object(tm.utils, "task_dir", return_value=temp_dir):
+                task_artifacts.write_pipeline_checkpoint(
+                    task_id,
+                    stage=const.PIPELINE_STAGE_SUBTITLE,
+                    artifacts={
+                        "video_script": "saved script",
+                        "video_terms": [],
+                        "audio_file": str(audio),
+                        "audio_duration": 3,
+                        "sub_maker": {
+                            "subs": ["saved script"],
+                            "offset": [[0, 30000000]],
+                        },
+                        "subtitle_path": str(subtitle),
+                    },
+                )
+
+                with patch.object(tm.sm, "state", state), patch.object(
+                    tm.utils, "check_ffmpeg_ready", return_value=True
+                ), patch.object(
+                    tm, "generate_script", side_effect=AssertionError("script repeated")
+                ), patch.object(
+                    tm, "generate_audio", side_effect=AssertionError("audio repeated")
+                ), patch.object(
+                    tm,
+                    "generate_subtitle",
+                    side_effect=AssertionError("subtitle repeated"),
+                ), patch.object(
+                    tm, "get_video_materials", return_value=[str(material_file)]
+                ), patch.object(
+                    tm,
+                    "generate_final_videos",
+                    return_value=([str(final_file)], [str(combined_file)], []),
+                ), patch.object(
+                    tm.upload_post.upload_post_service,
+                    "is_configured",
+                    return_value=False,
+                ):
+                    result = tm._run_pipeline(
+                        task_id, params, resume_from_checkpoint=True
+                    )
+
+        self.assertEqual(result["videos"], [str(final_file)])
+        self.assertEqual(state.get_task(task_id)["state"], const.TASK_STATE_COMPLETE)
+
+    def test_corrupt_audio_checkpoint_regenerates_from_audio_stage(self):
+        state = MemoryState()
+        task_id = "resume-corrupt-audio"
+        state.update_task(task_id, state=const.TASK_STATE_PROCESSING, progress=20)
+        params = VideoParams(
+            video_subject="resume",
+            video_script="saved script",
+            video_source="local",
+        )
+        generated_audio = MagicMock(return_value=("new-audio.mp3", 3, None))
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            tm.utils, "task_dir", return_value=temp_dir
+        ):
+            task_artifacts.write_pipeline_checkpoint(
+                task_id,
+                stage=const.PIPELINE_STAGE_AUDIO,
+                artifacts={
+                    "video_script": "saved script",
+                    "video_terms": [],
+                    "audio_file": str(Path(temp_dir) / "missing.mp3"),
+                    "audio_duration": 3,
+                },
+            )
+            with patch.object(tm.sm, "state", state), patch.object(
+                tm.utils, "check_ffmpeg_ready", return_value=True
+            ), patch.object(
+                tm, "generate_script", side_effect=AssertionError("script repeated")
+            ), patch.object(tm, "generate_audio", generated_audio), patch.object(
+                tm, "generate_subtitle", return_value=""
+            ):
+                result = tm._run_pipeline(
+                    task_id,
+                    params,
+                    stop_at="audio",
+                    resume_from_checkpoint=True,
+                )
+
+        self.assertEqual(result["audio_file"], "new-audio.mp3")
+        self.assertEqual(generated_audio.call_count, 1)
 
     def test_is_task_busy_covers_generation_and_cross_posting(self):
         """删除入口必须同时识别视频生成和跨平台发布的活跃状态。"""
@@ -149,6 +416,210 @@ class TestTaskService(unittest.TestCase):
         self.assertEqual(result, ["processed-uploaded.mp4", "pexels-fill.mp4"])
         preprocess.assert_called_once()
         download.assert_called_once()
+
+    def test_get_video_materials_allows_only_current_task_upload_directory(self):
+        task_id = "task-owned-local-materials"
+        params = VideoParams(video_subject="test", video_source="local")
+        params.video_materials = [
+            MaterialInfo(provider="local", url="task-upload.png")
+        ]
+        processed = MaterialInfo(provider="local", url="processed-task-upload.mp4")
+        expected_dir = os.path.join(utils.task_dir(task_id), "uploaded-materials")
+
+        def preprocess_with_task_root(
+            *,
+            materials,
+            clip_duration,
+            image_motion_mode,
+            image_zoom_strength,
+            allowed_material_dirs=None,
+        ):
+            self.assertEqual(allowed_material_dirs, [expected_dir])
+            self.assertEqual(image_zoom_strength, "noticeable")
+            return [processed]
+
+        with patch.object(
+            tm.video,
+            "preprocess_video",
+            side_effect=preprocess_with_task_root,
+        ):
+            result = tm.get_video_materials(task_id, params, [], 12)
+
+        self.assertEqual(result, ["processed-task-upload.mp4"])
+
+    def test_approved_local_matches_reorder_only_current_task_materials(self):
+        task_id = "matched-owned-materials"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            upload_dir = Path(temp_dir) / "uploaded-materials"
+            upload_dir.mkdir()
+            first = upload_dir / "first.jpg"
+            second = upload_dir / "second.jpg"
+            first.write_bytes(b"first")
+            second.write_bytes(b"second")
+            first_hash = tm._sha256_file(str(first))
+            second_hash = tm._sha256_file(str(second))
+            params = VideoParams.model_validate(
+                {
+                    "video_subject": "matched",
+                    "video_source": "local",
+                    "video_materials": [
+                        {"provider": "local", "url": str(first)},
+                        {"provider": "local", "url": str(second)},
+                    ],
+                    "script_segments": [
+                        {"index": 1, "title": "一", "text": "第一段"},
+                        {"index": 2, "title": "二", "text": "第二段"},
+                    ],
+                    "material_matches": [
+                        {"segment_index": 1, "material_id": second_hash, "confidence": 0.9, "reason": "二"},
+                        {"segment_index": 2, "material_id": first_hash, "confidence": 0.8, "reason": "一"},
+                    ],
+                    "material_match_strategy": "local_vision",
+                }
+            )
+            with patch.object(tm.utils, "task_dir", return_value=temp_dir):
+                ordered = tm.order_task_local_materials(task_id, params)
+
+        self.assertEqual([item.url for item in ordered], [str(second), str(first)])
+
+    def test_approved_matches_reject_cross_task_duplicate_omission_and_stale_hash(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            upload_dir = Path(temp_dir) / "uploaded-materials"
+            upload_dir.mkdir()
+            owned = upload_dir / "owned.jpg"
+            owned.write_bytes(b"owned")
+            outside = Path(temp_dir).parent / "outside-owned-test.jpg"
+            outside.write_bytes(b"outside")
+            base = {
+                "video_subject": "matched",
+                "video_source": "local",
+                "script_segments": [{"index": 1, "title": "一", "text": "第一段"}],
+                "material_matches": [{"segment_index": 1, "material_id": "0" * 64, "confidence": 1, "reason": ""}],
+                "material_match_strategy": "local_vision",
+            }
+            try:
+                with patch.object(tm.utils, "task_dir", return_value=temp_dir):
+                    for urls, message in [
+                        ([str(outside)], "当前任务"),
+                        ([str(owned), str(owned)], "重复"),
+                        ([str(owned)], "已变化"),
+                    ]:
+                        params = VideoParams.model_validate(
+                            {**base, "video_materials": [{"provider": "local", "url": value} for value in urls]}
+                        )
+                        with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                            tm.order_task_local_materials("task", params)
+            finally:
+                outside.unlink(missing_ok=True)
+
+    def test_prepare_timeline_uses_authoritative_script_segments(self):
+        params = VideoParams.model_validate(
+            {
+                "video_subject": "segments",
+                "script_segments": [
+                    {"index": 1, "title": "甲", "text": "第一段。"},
+                    {"index": 2, "title": "乙", "text": "第二段。"},
+                ],
+            }
+        )
+        alignment = _alignment_result(precise=True)
+        with (
+            patch.object(tm.segment_timeline, "build_segment_timeline") as build,
+            patch.object(tm.task_artifacts, "write_segment_timeline", return_value="timeline.json"),
+        ):
+            build.return_value = MagicMock()
+            result = tm.prepare_segment_timeline(
+                "task", params, "第一段。\n\n第二段。", __file__, 2.0, "", alignment
+            )
+
+        boundaries = build.call_args.args[1]
+        self.assertEqual([(item.index, item.title, item.text) for item in boundaries], [(1, "甲", "第一段。"), (2, "乙", "第二段。")])
+        self.assertEqual(result["mode"], "precise")
+
+    def test_prepare_timeline_preserves_safe_hybrid_mode(self):
+        params = VideoParams(video_subject="hybrid")
+        with tempfile.TemporaryDirectory() as temp_dir:
+            audio_path = os.path.join(temp_dir, "audio.mp3")
+            Path(audio_path).write_bytes(b"audio")
+            with (
+                patch.object(tm.utils, "task_dir", return_value=temp_dir),
+                patch.object(task_artifacts.utils, "task_dir", return_value=temp_dir),
+            ):
+                result = tm.prepare_segment_timeline(
+                    "task",
+                    params,
+                    "第一段。\n\n第二段。",
+                    audio_path,
+                    2.0,
+                    os.path.join(temp_dir, "subtitle.srt"),
+                    _hybrid_alignment_result(),
+                )
+
+        self.assertEqual(result["mode"], "hybrid")
+
+    def test_balanced_pipeline_accepts_safe_hybrid_timeline(self):
+        params = VideoParams(
+            video_subject="hybrid balanced",
+            video_source="local",
+            video_generation_mode="balanced",
+            bgm_type="",
+        )
+        timeline = MagicMock(
+            alignment_strategy="hybrid_chunk_alignment",
+            segments=(MagicMock(), MagicMock()),
+        )
+
+        eligible, reason = tm.is_balanced_pipeline_eligible(
+            params, ["one.jpg", "two.png"], timeline
+        )
+
+        self.assertTrue(eligible)
+        self.assertEqual(reason, "eligible")
+
+    def test_subtitle_chunk_progress_is_checkpointed_between_40_and_45(self):
+        state = MemoryState()
+        state.update_task("task", state=const.TASK_STATE_PROCESSING, progress=30)
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            tm.utils, "task_dir", return_value=temp_dir
+        ), patch.object(
+            task_artifacts.utils, "task_dir", return_value=temp_dir
+        ), patch.object(tm.sm, "state", state):
+            callback = tm._subtitle_chunk_progress_callback(
+                "task", "audio.mp3", 20.0, "subtitle.srt"
+            )
+            callback(
+                tm.subtitle_alignment.ChunkProgress(
+                    current=3,
+                    total=5,
+                    cache_hits=2,
+                    precise=0,
+                    hybrid=0,
+                    estimated=0,
+                    resumed=True,
+                )
+            )
+            checkpoint = task_artifacts.read_pipeline_checkpoint("task")
+
+        saved = state.get_task("task")
+        self.assertEqual(saved["progress"], 43)
+        self.assertEqual(saved["progress_current"], 3)
+        self.assertEqual(saved["progress_total"], 5)
+        self.assertTrue(saved["progress_resumed"])
+        self.assertEqual(checkpoint["artifacts"]["audio_file"], "audio.mp3")
+
+    def test_explicit_audio_timing_enables_precise_alignment_for_non_fish_voice(self):
+        params = VideoParams(
+            video_subject="aligned edge voice",
+            voice_name="zh-CN-XiaoxiaoNeural-Female",
+            subtitle_enabled=True,
+            audio_timing_recognition_enabled=True,
+        )
+        with patch.object(
+            tm.subtitle_alignment.AlignmentSettings,
+            "from_mapping",
+            return_value=MagicMock(mode="smart"),
+        ):
+            self.assertTrue(tm._should_use_smart_fish_alignment(params, "edge"))
 
     def test_get_video_materials_uses_material_aspect_for_remote_search(self):
         params = VideoParams(
@@ -1204,6 +1675,209 @@ class TestTaskService(unittest.TestCase):
             [item[2] for item in items],
             ["这是一个非常重要的", "产品介绍"],
         )
+
+    def test_generate_subtitle_routes_generated_fish_audio_to_smart_alignment(self):
+        task_id = "test-fish-smart-subtitle"
+        task_dir = utils.task_dir(task_id)
+        audio_file = os.path.join(task_dir, "audio.mp3")
+        Path(audio_file).write_bytes(b"audio")
+        params = VideoParams(
+            video_subject="fish",
+            video_script="确认口播",
+            voice_name="fish_audio:voice-id:旁白",
+            subtitle_enabled=True,
+            short_voiceover_subtitles=True,
+        )
+
+        def fake_smart(audio_file, script, subtitle_file, short_subtitles=False):
+            Path(subtitle_file).write_text(
+                "1\n00:00:00,000 --> 00:00:01,000\n确认口播\n\n",
+                encoding="utf-8",
+            )
+            return MagicMock(
+                report=MagicMock(
+                    strategy="asr_forced_alignment",
+                    elapsed_seconds=0.2,
+                    coverage=1.0,
+                    cache_hit=False,
+                    fallback_reason="",
+                )
+            )
+
+        try:
+            with (
+                patch.object(
+                    tm.config,
+                    "app",
+                    dict(tm.config.app, subtitle_provider="edge"),
+                ),
+                patch.object(
+                    tm.config, "subtitle_alignment", {"mode": "smart"}
+                ),
+                patch.object(
+                    tm.subtitle_alignment,
+                    "generate_fish_aligned_subtitle",
+                    side_effect=fake_smart,
+                ) as smart,
+                patch.object(tm.voice, "create_subtitle") as legacy,
+            ):
+                subtitle_path = tm.generate_subtitle(
+                    task_id,
+                    params,
+                    "确认口播",
+                    object(),
+                    audio_file,
+                )
+        finally:
+            shutil.rmtree(task_dir, ignore_errors=True)
+
+        self.assertTrue(subtitle_path.endswith("subtitle.srt"))
+        smart.assert_called_once_with(
+            audio_file=audio_file,
+            script="确认口播",
+            subtitle_file=subtitle_path,
+            short_subtitles=True,
+        )
+        legacy.assert_not_called()
+
+    def test_smart_fish_alignment_routing_boundaries(self):
+        fish = VideoParams(
+            video_subject="fish",
+            voice_name="fish_audio:voice-id:旁白",
+            subtitle_enabled=True,
+        )
+        custom_audio = fish.model_copy(update={"custom_audio_file": "voice.mp3"})
+        storyboard = fish.model_copy(update={"storyboard_project": {"shots": []}})
+        non_fish = fish.model_copy(update={"voice_name": "zh-CN-XiaoxiaoNeural-Female"})
+
+        with patch.object(tm.config, "subtitle_alignment", {"mode": "smart"}):
+            self.assertTrue(tm._should_use_smart_fish_alignment(fish, "edge"))
+            self.assertFalse(
+                tm._should_use_smart_fish_alignment(custom_audio, "edge")
+            )
+            self.assertFalse(
+                tm._should_use_smart_fish_alignment(storyboard, "edge")
+            )
+            self.assertFalse(
+                tm._should_use_smart_fish_alignment(non_fish, "edge")
+            )
+            self.assertFalse(tm._should_use_smart_fish_alignment(fish, "whisper"))
+
+        with patch.object(tm.config, "subtitle_alignment", {"mode": "off"}):
+            self.assertFalse(tm._should_use_smart_fish_alignment(fish, "edge"))
+
+    def test_generate_audio_prepares_alignment_for_fish_voice(self):
+        task_id = "test-fish-alignment-prewarm"
+        task_dir = utils.task_dir(task_id)
+        params = VideoParams(
+            video_subject="fish",
+            voice_name="fish_audio:voice-id:旁白",
+            voice_rate=1.0,
+        )
+
+        try:
+            with (
+                patch.object(
+                    tm.config,
+                    "app",
+                    dict(tm.config.app, subtitle_provider="edge"),
+                ),
+                patch.object(tm.subtitle_alignment, "prepare_fish_alignment") as prepare,
+                patch.object(tm.voice, "tts", return_value=object()),
+                patch.object(tm.voice, "get_audio_duration", return_value=1.0),
+            ):
+                tm.generate_audio(task_id, params, "确认口播")
+        finally:
+            shutil.rmtree(task_dir, ignore_errors=True)
+
+        prepare.assert_called_once_with()
+
+    def test_generate_audio_prepares_alignment_before_reusing_fish_preview(self):
+        task_id = "test-fish-preview-alignment-prewarm"
+        task_dir = utils.task_dir(task_id)
+        audio_file = os.path.join(task_dir, "voice-preview.mp3")
+        os.makedirs(task_dir, exist_ok=True)
+        Path(audio_file).write_bytes(b"audio")
+        params = VideoParams(
+            video_subject="fish",
+            voice_name="fish_audio:voice-id:旁白",
+            voice_rate=1.0,
+            voice_volume=1.0,
+            subtitle_enabled=True,
+        )
+        preview = {
+            "script": "确认口播",
+            "voice_name": params.voice_name,
+            "voice_rate": 1.0,
+            "voice_volume": 1.0,
+            "audio_file": audio_file,
+            "duration": 1.0,
+            "sub_maker": object(),
+        }
+
+        try:
+            with (
+                patch.object(
+                    tm.config,
+                    "app",
+                    dict(tm.config.app, subtitle_provider="edge"),
+                ),
+                patch.object(
+                    tm.subtitle_alignment, "prepare_fish_alignment"
+                ) as prepare,
+            ):
+                result = tm.generate_audio(
+                    task_id,
+                    params,
+                    "确认口播",
+                    voice_preview=preview,
+                )
+        finally:
+            shutil.rmtree(task_dir, ignore_errors=True)
+
+        self.assertEqual(result[0], audio_file)
+        prepare.assert_called_once_with()
+
+    def test_generate_audio_skips_alignment_preparation_when_ineligible(self):
+        task_id = "test-fish-alignment-prewarm-exclusions"
+        task_dir = utils.task_dir(task_id)
+        base = VideoParams(
+            video_subject="fish",
+            voice_name="fish_audio:voice-id:旁白",
+            voice_rate=1.0,
+            subtitle_enabled=True,
+        )
+
+        try:
+            for subtitle_provider, params in (
+                ("whisper", base),
+                ("edge", base.model_copy(update={"subtitle_enabled": False})),
+            ):
+                with (
+                    self.subTest(
+                        subtitle_provider=subtitle_provider,
+                        subtitle_enabled=params.subtitle_enabled,
+                    ),
+                    patch.object(
+                        tm.config,
+                        "app",
+                        dict(
+                            tm.config.app,
+                            subtitle_provider=subtitle_provider,
+                        ),
+                    ),
+                    patch.object(
+                        tm.subtitle_alignment, "prepare_fish_alignment"
+                    ) as prepare,
+                    patch.object(tm.voice, "tts", return_value=object()),
+                    patch.object(
+                        tm.voice, "get_audio_duration", return_value=1.0
+                    ),
+                ):
+                    tm.generate_audio(task_id, params, "确认口播")
+                    prepare.assert_not_called()
+        finally:
+            shutil.rmtree(task_dir, ignore_errors=True)
 
     def test_start_returns_each_intermediate_result(self):
         """
@@ -2295,6 +2969,230 @@ class TestTaskService(unittest.TestCase):
         )
         result = tm.start(task_id=task_id, params=params)
         print(result)
+
+
+    def test_start_stops_in_resumable_alignment_required_state(self):
+        task_id = "alignment-required"
+        params = VideoParams(
+            video_subject="alignment",
+            video_script="第一段。\n\n第二段。",
+            voice_name="fish_audio:voice-id:旁白",
+            video_source="local",
+        )
+        state = MemoryState()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            audio_path = os.path.join(temp_dir, "audio.mp3")
+            Path(audio_path).write_bytes(b"audio")
+            with (
+                patch.object(tm.utils, "task_dir", return_value=temp_dir),
+                patch.object(tm.utils, "check_ffmpeg_ready", return_value=True),
+                patch.object(tm, "generate_script", return_value=params.video_script),
+                patch.object(tm, "generate_terms", return_value=[]),
+                patch.object(tm, "save_script_data"),
+                patch.object(
+                    tm, "generate_audio", return_value=(audio_path, 2.0, object())
+                ),
+                patch.object(
+                    tm,
+                    "generate_subtitle",
+                    return_value=(
+                        os.path.join(temp_dir, "subtitle.srt"),
+                        _alignment_result(precise=False, reason="asr_timeout"),
+                    ),
+                ),
+                patch.object(tm, "_should_use_smart_fish_alignment", return_value=True),
+                patch.object(tm, "get_video_materials") as get_materials,
+                patch.object(tm.sm, "state", state),
+            ):
+                result = tm.start(task_id, params)
+
+            self.assertEqual(result["state"], const.TASK_STATE_ALIGNMENT_REQUIRED)
+            self.assertEqual(result["action_required"], "retry_alignment")
+            self.assertEqual(result["alignment_failure_reason"], "asr_timeout")
+            self.assertEqual(result["progress"], 45)
+            get_materials.assert_not_called()
+            with patch.object(task_artifacts.utils, "task_dir", return_value=temp_dir):
+                checkpoint = task_artifacts.read_pipeline_checkpoint(task_id)
+            self.assertEqual(checkpoint["stage"], const.PIPELINE_STAGE_SUBTITLE)
+            self.assertEqual(checkpoint["artifacts"]["audio_file"], audio_path)
+
+    def test_explicit_estimated_timeline_opt_in_continues_with_warning(self):
+        task_id = "estimated-timeline-opt-in"
+        params = VideoParams(
+            video_subject="alignment",
+            video_script="第一段。\n\n第二段。",
+            voice_name="fish_audio:voice-id:旁白",
+            video_source="local",
+            allow_estimated_timeline=True,
+        )
+        state = MemoryState()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            audio_path = os.path.join(temp_dir, "audio.mp3")
+            Path(audio_path).write_bytes(b"audio")
+            with (
+                patch.object(tm.utils, "task_dir", return_value=temp_dir),
+                patch.object(tm.utils, "check_ffmpeg_ready", return_value=True),
+                patch.object(tm, "generate_script", return_value=params.video_script),
+                patch.object(tm, "generate_terms", return_value=[]),
+                patch.object(tm, "save_script_data"),
+                patch.object(
+                    tm, "generate_audio", return_value=(audio_path, 2.0, object())
+                ),
+                patch.object(
+                    tm,
+                    "generate_subtitle",
+                    return_value=(
+                        os.path.join(temp_dir, "subtitle.srt"),
+                        _alignment_result(precise=False, reason="low_alignment_coverage"),
+                    ),
+                ),
+                patch.object(tm, "_should_use_smart_fish_alignment", return_value=True),
+                patch.object(tm, "get_video_materials", return_value=["clip.mp4"]),
+                patch.object(
+                    tm,
+                    "generate_final_videos",
+                    return_value=(["final.mp4"], ["combined.mp4"], []),
+                ),
+                patch.object(
+                    tm.upload_post.upload_post_service,
+                    "is_configured",
+                    return_value=False,
+                ),
+                patch.object(tm.sm, "state", state),
+            ):
+                result = tm.start(task_id, params)
+
+            self.assertEqual(result["videos"], ["final.mp4"])
+            self.assertTrue(
+                any(
+                    item.get("code") == "estimated_timeline"
+                    for item in result["warnings"]
+                )
+            )
+            with patch.object(task_artifacts.utils, "task_dir", return_value=temp_dir):
+                checkpoint = task_artifacts.read_pipeline_checkpoint(task_id)
+            self.assertEqual(checkpoint["artifacts"]["timeline_mode"], "estimated")
+
+    def test_precise_alignment_writes_canonical_timeline_checkpoint(self):
+        task_id = "precise-segment-timeline"
+        params = VideoParams(
+            video_subject="alignment",
+            video_script="第一段。\n\n第二段。",
+            voice_name="fish_audio:voice-id:旁白",
+            video_source="local",
+        )
+        state = MemoryState()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            audio_path = os.path.join(temp_dir, "audio.mp3")
+            Path(audio_path).write_bytes(b"audio")
+            with (
+                patch.object(tm.utils, "task_dir", return_value=temp_dir),
+                patch.object(tm.utils, "check_ffmpeg_ready", return_value=True),
+                patch.object(tm, "generate_script", return_value=params.video_script),
+                patch.object(tm, "generate_terms", return_value=[]),
+                patch.object(tm, "save_script_data"),
+                patch.object(
+                    tm, "generate_audio", return_value=(audio_path, 2.0, object())
+                ),
+                patch.object(
+                    tm,
+                    "generate_subtitle",
+                    return_value=(
+                        os.path.join(temp_dir, "subtitle.srt"),
+                        _alignment_result(precise=True),
+                    ),
+                ),
+                patch.object(tm, "_should_use_smart_fish_alignment", return_value=True),
+                patch.object(tm.sm, "state", state),
+            ):
+                result = tm.start(task_id, params, stop_at="timeline")
+
+            self.assertEqual(result["timeline_mode"], "precise")
+            self.assertTrue(os.path.isfile(result["segment_timeline_path"]))
+            with patch.object(task_artifacts.utils, "task_dir", return_value=temp_dir):
+                checkpoint = task_artifacts.read_pipeline_checkpoint(task_id)
+            self.assertEqual(checkpoint["stage"], const.PIPELINE_STAGE_TIMELINE)
+
+    def test_alignment_resume_reuses_audio_and_subtitle_checkpoint(self):
+        task_id = "resume-alignment-only"
+        params = VideoParams(
+            video_subject="alignment",
+            video_script="第一段。\n\n第二段。",
+            voice_name="fish_audio:voice-id:旁白",
+            video_source="local",
+        )
+        state = MemoryState()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            audio_path = os.path.join(temp_dir, "audio.mp3")
+            subtitle_path = os.path.join(temp_dir, "subtitle.srt")
+            Path(audio_path).write_bytes(b"audio")
+            Path(subtitle_path).write_text("subtitle", encoding="utf-8")
+            with patch.object(task_artifacts.utils, "task_dir", return_value=temp_dir):
+                task_artifacts.write_pipeline_checkpoint(
+                    task_id,
+                    stage=const.PIPELINE_STAGE_SUBTITLE,
+                    artifacts={
+                        "video_script": params.video_script,
+                        "video_terms": [],
+                        "audio_file": audio_path,
+                        "audio_duration": 2.0,
+                        "sub_maker": None,
+                        "subtitle_path": subtitle_path,
+                    },
+                )
+            with (
+                patch.object(tm.utils, "task_dir", return_value=temp_dir),
+                patch.object(tm.utils, "check_ffmpeg_ready", return_value=True),
+                patch.object(tm, "_should_use_smart_fish_alignment", return_value=True),
+                patch.object(tm, "generate_audio") as generate_audio,
+                patch.object(tm, "generate_subtitle") as generate_subtitle,
+                patch.object(
+                    tm.subtitle_alignment,
+                    "generate_fish_aligned_subtitle",
+                    return_value=_alignment_result(precise=True),
+                ),
+                patch.object(tm.sm, "state", state),
+            ):
+                result = tm.start(
+                    task_id,
+                    params,
+                    stop_at="timeline",
+                    resume_from_checkpoint=True,
+                )
+
+            self.assertEqual(result["timeline_mode"], "precise")
+            generate_audio.assert_not_called()
+            generate_subtitle.assert_not_called()
+
+    def test_matched_local_materials_use_canonical_timeline_composition(self):
+        params = VideoParams(
+            video_subject="matched local",
+            video_source="local",
+            match_materials_to_script=True,
+            bgm_type="",
+        )
+        timeline = MagicMock(audio_duration=4.0)
+        with (
+            patch.object(tm.utils, "task_dir", return_value="task-dir"),
+            patch.object(tm.video, "combine_videos_with_timeline") as combine_timeline,
+            patch.object(tm.video, "combine_videos") as combine_legacy,
+            patch.object(tm.video, "generate_video", return_value=True),
+            patch.object(tm, "checkpoint_or_pause"),
+            patch.object(tm.sm.state, "patch_task"),
+        ):
+            tm.generate_final_videos(
+                "matched-local",
+                params,
+                ["one.mp4", "two.mp4"],
+                "audio.mp3",
+                "subtitle.srt",
+                4.0,
+                segment_timeline=timeline,
+            )
+
+        combine_timeline.assert_called_once()
+        self.assertIs(combine_timeline.call_args.kwargs["timeline"], timeline)
+        combine_legacy.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 from app.config import config
 from app.models.schema import MaterialInfo
 from app.services import video as vd
+from app.services.segment_timeline import SegmentInterval, SegmentTimeline
 from app.utils import utils
 
 resources_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "resources")
@@ -444,6 +445,38 @@ class TestVideoService(unittest.TestCase):
 
         self.assertEqual(materials, [])
 
+    def test_preprocess_video_accepts_material_from_explicit_task_upload_directory(self):
+        """WebUI task-owned uploads are safe only when the caller names that root."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            upload_dir = Path(temp_dir) / "uploaded-materials"
+            upload_dir.mkdir()
+            image_path = upload_dir / "task-image.png"
+            image_path.write_bytes(b"test image payload")
+            material = MaterialInfo(provider="local", url=str(image_path))
+            clip = _FakeMoviePyClip()
+            clip.size = (1086, 1448)
+            rendered_path = str(upload_dir / "task-image-rendered.mp4")
+
+            with (
+                patch.object(
+                    vd,
+                    "_open_image_clip_with_fallback",
+                    return_value=(clip, str(image_path)),
+                ),
+                patch.object(
+                    vd,
+                    "render_image_zoom_video",
+                    return_value=rendered_path,
+                ),
+            ):
+                materials = vd.preprocess_video(
+                    [material],
+                    clip_duration=4,
+                    allowed_material_dirs=[str(upload_dir)],
+                )
+
+        self.assertEqual([item.url for item in materials], [rendered_path])
+
     def test_get_bgm_file_accepts_song_directory_filename(self):
         """
         BGM 列表接口现在只暴露文件名；生成视频时应能把文件名安全解析回
@@ -781,6 +814,88 @@ class TestVideoService(unittest.TestCase):
                     video_transition_mode=None,
                 )
                 self.assertEqual(result, combined_video_path)
+
+    def test_combine_videos_with_timeline_uses_each_exact_segment_duration(self):
+        timeline = SegmentTimeline(
+            version=1,
+            audio_sha256="audio",
+            script_sha256="script",
+            audio_duration=4.0,
+            alignment_strategy="asr_forced_alignment",
+            coverage=1.0,
+            segments=(
+                SegmentInterval(1, "一", "第一段", 0.0, 1.25, (1,)),
+                SegmentInterval(2, "二", "第二段", 1.25, 4.0, (2,)),
+            ),
+            captions=(),
+        )
+
+        class _PreparedClip:
+            def __init__(self, duration):
+                self.duration = duration
+
+            def close(self):
+                pass
+
+        requested = []
+
+        def prepare(video_path, duration, **_kwargs):
+            requested.append((video_path, duration))
+            return _PreparedClip(duration)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output = os.path.join(temp_dir, "combined.mp4")
+            with (
+                patch.object(
+                    vd, "_prepare_timeline_material_clip", side_effect=prepare
+                ),
+                patch.object(vd, "_write_videofile_with_codec_fallback"),
+                patch.object(vd, "concat_video_clips_with_ffmpeg") as concat,
+                patch.object(vd, "delete_files"),
+                patch.object(vd, "AudioFileClip") as audio_clip,
+            ):
+                result = vd.combine_videos_with_timeline(
+                    combined_video_path=output,
+                    video_paths=["first.mp4", "second.mp4"],
+                    timeline=timeline,
+                    audio_file="voice.mp3",
+                )
+
+        self.assertEqual(result, output)
+        self.assertEqual(requested, [("first.mp4", 1.25), ("second.mp4", 2.75)])
+        self.assertEqual(concat.call_args.kwargs["max_duration"], 4.0)
+        self.assertEqual(len(concat.call_args.kwargs["clip_files"]), 2)
+        audio_clip.assert_not_called()
+
+    def test_timeline_material_clip_loops_short_source_to_exact_duration(self):
+        class _FakeClip:
+            def __init__(self, duration=1.0):
+                self.duration = duration
+                self.size = (1080, 1920)
+
+            def with_effects(self, effects):
+                self.effect = effects[0]
+                self.duration = self.effect.duration
+                return self
+
+            def subclipped(self, start, end):
+                self.duration = end - start
+                return self
+
+        clip = _FakeClip(1.0)
+        with patch.object(vd, "_open_video_clip_quietly", return_value=clip):
+            prepared = vd._prepare_timeline_material_clip(
+                "short.mp4",
+                3.5,
+                target_width=1080,
+                target_height=1920,
+                clip_speed=1.0,
+                video_fit_mode=vd.VideoFitMode.cover,
+                visual_background_mode="black",
+                visual_position="center",
+            )
+
+        self.assertAlmostEqual(prepared.duration, 3.5)
 
     def _capture_source_ranges_for_clip_speed(
         self,
